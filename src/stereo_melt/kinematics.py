@@ -60,6 +60,7 @@ def dh_dt(
     robust_c: float = 4.685,
     robust_max_iter: int = 8,
     robust_tol: float = 1e-3,
+    epoch_sigma: np.ndarray | None = None,
 ) -> xr.Dataset:
     r"""Return the per-pixel linear trend of a time-indexed raster stack.
 
@@ -87,6 +88,13 @@ def dh_dt(
     robust_max_iter, robust_tol : optional
         Iteration cap and relative-change stopping criterion on the
         per-pixel slope.
+    epoch_sigma : numpy.ndarray, shape ``(time,)``, optional
+        Per-epoch observation error (stack units). When given, the fit is
+        weighted least squares with weights ``1/epoch_sigma**2`` -- for
+        stacks that mix sources of different precision (strips, ICESat-2,
+        CryoSat-2 swath passes) -- and the robust step reweights residuals
+        standardised by their epoch's sigma. ``None`` (default) is the
+        unweighted fit, unchanged.
 
     Returns
     -------
@@ -107,98 +115,120 @@ def dh_dt(
         raise ValueError("stack must have a 'time' dimension")
     if stack.sizes["time"] < min_count:
         raise ValueError(f"stack has {stack.sizes['time']} time samples; need >= {min_count}")
+    sigma = None
+    if epoch_sigma is not None:
+        sigma = np.asarray(epoch_sigma, dtype="float64")
+        if sigma.shape != (stack.sizes["time"],) or not np.all(np.isfinite(sigma) & (sigma > 0)):
+            raise ValueError("epoch_sigma must be a positive finite array with one value per epoch")
 
     # Time coordinate expressed as seconds since the first sample
     t_ns = stack["time"].values.astype("datetime64[ns]").astype("int64")
     t = (t_ns - t_ns.min()).astype("float64") * 1e-9
-
-    # Upload the (time, y, x) cube to the active backend; element-wise
-    # ops below run on numpy or cupy depending on STEREO_MELT_BACKEND.
-    y = asarray(np.asarray(stack.values, dtype="float64"))
-    finite = xp.isfinite(y)
-    n = finite.sum(axis=0)
-
     T = asarray(t[:, None, None])
-    mask = finite.astype("float64")
-    Tw = T * mask
-    Yw = xp.where(finite, y, 0.0)
-
-    sumT = Tw.sum(axis=0)
-    sumY = Yw.sum(axis=0)
-    sumTT = (Tw * T).sum(axis=0)
-    sumTY = (Tw * Yw).sum(axis=0)
-
-    denom = n * sumTT - sumT * sumT
+    S = None if sigma is None else asarray(sigma[:, None, None])
+    vals = stack.values
+    nt, ny, nx = vals.shape
+    blocks = _row_blocks(nt, ny, nx)
     nan_scalar = xp.asarray(np.nan)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        slope = xp.where(denom > 0, (n * sumTY - sumT * sumY) / denom, nan_scalar)
-        intercept = xp.where(n > 0, (sumY - slope * sumT) / xp.maximum(n, 1), nan_scalar)
-        pred = slope[None, :, :] * T + intercept[None, :, :]
-        residuals = xp.where(finite, y - pred, nan_scalar)
-        ss_res = xp.nansum(residuals * residuals, axis=0)
-        rmse = xp.where(n > 2, xp.sqrt(ss_res / xp.maximum(n - 2, 1)), nan_scalar)
+
+    def load(sl):
+        # one row block of the (time, y, x) cube, uploaded to the active backend (numpy or cupy)
+        y = asarray(np.asarray(vals[:, sl], dtype="float64"))
+        finite = xp.isfinite(y)
+        return y, finite, xp.where(finite, y, 0.0)
+
+    def sums(w, Yw):
+        return (w.sum(axis=0), (w * T).sum(axis=0), (w * Yw).sum(axis=0),
+                (w * T * T).sum(axis=0), (w * T * Yw).sum(axis=0))
+
+    slope = xp.full((ny, nx), np.nan)
+    intercept = xp.full((ny, nx), np.nan)
+    n = xp.zeros((ny, nx), dtype=np.int64)
+    for sl in blocks:
+        y, finite, Yw = load(sl)
+        n[sl] = finite.sum(axis=0)
+        if S is None:
+            mask = finite.astype("float64")
+            Tw = T * mask
+            sumT = Tw.sum(axis=0)
+            sumY = Yw.sum(axis=0)
+            sumTT = (Tw * T).sum(axis=0)
+            sumTY = (Tw * Yw).sum(axis=0)
+            nb = n[sl]
+            denom = nb * sumTT - sumT * sumT
+            with np.errstate(invalid="ignore", divide="ignore"):
+                slope[sl] = xp.where(denom > 0, (nb * sumTY - sumT * sumY) / denom, nan_scalar)
+                intercept[sl] = xp.where(nb > 0, (sumY - slope[sl] * sumT) / xp.maximum(nb, 1), nan_scalar)
+        else:
+            slope[sl], intercept[sl] = _weighted_line(sums(xp.where(finite, 1.0 / (S * S), 0.0), Yw), nan_scalar)
 
     bad = n < min_count
     slope = xp.where(bad, nan_scalar, slope)
     intercept = xp.where(bad, nan_scalar, intercept)
-    rmse = xp.where(bad, nan_scalar, rmse)
 
     if robust:
-        # IRLS with Tukey biweight on observation residuals, basin-wide
-        # MAD scale (per-pixel MAD is too noisy with 5-30 obs / pixel).
-        # NaN cells are zero-weighted throughout.
+        # IRLS with Tukey biweight on observation residuals (standardised by the epoch
+        # sigma when weighted), basin-wide MAD scale (per-pixel MAD is too noisy with
+        # 5-30 obs / pixel), taken over the residuals of EVERY row block so the fit does
+        # not depend on the blocking. NaN cells are zero-weighted throughout.
         for _ in range(int(robust_max_iter)):
-            pred = slope[None, :, :] * T + intercept[None, :, :]
-            r_obs = xp.where(finite, y - pred, 0.0)
-            abs_r = xp.where(finite, xp.abs(r_obs), xp.asarray(np.nan))
-            med = xp.nanmedian(abs_r)
-            mad = xp.nanmedian(xp.abs(abs_r - med))
-            scale = 1.4826 * float(to_numpy(mad))
+            absr = []
+            for sl in blocks:
+                y, finite, _ = load(sl)
+                r = y - (slope[sl][None, :, :] * T + intercept[sl][None, :, :])
+                if S is not None:
+                    r = r / S
+                a = xp.where(finite, xp.abs(r), nan_scalar)
+                absr.append(a[xp.isfinite(a)])
+            absr = xp.concatenate(absr)
+            if absr.size == 0:
+                break
+            med = xp.median(absr)
+            scale = 1.4826 * float(to_numpy(xp.median(xp.abs(absr - med))))
+            del absr
             if not np.isfinite(scale) or scale < 1e-9:
                 break
-            u = r_obs / (robust_c * scale)
-            w = xp.where(
-                finite & (xp.abs(u) < 1.0),
-                (1.0 - u * u) ** 2,
-                xp.asarray(0.0),
-            )
-            sumW = w.sum(axis=0)
-            sumWT = (w * T).sum(axis=0)
-            sumWY = (w * Yw).sum(axis=0)
-            sumWTT = (w * T * T).sum(axis=0)
-            sumWTY = (w * T * Yw).sum(axis=0)
-            denom_w = sumW * sumWTT - sumWT * sumWT
-            with np.errstate(invalid="ignore", divide="ignore"):
-                new_slope = xp.where(
-                    denom_w > 0,
-                    (sumW * sumWTY - sumWT * sumWY) / denom_w,
-                    slope,
-                )
-                new_intercept = xp.where(
-                    sumW > 0,
-                    (sumWY - new_slope * sumWT) / xp.maximum(sumW, 1e-12),
-                    intercept,
-                )
-            denom_chk = float(to_numpy(xp.nanmax(xp.abs(slope))))
-            if denom_chk > 0:
-                rel_change = float(to_numpy(
-                    xp.nanmax(xp.abs(new_slope - slope))
-                )) / denom_chk
-            else:
-                rel_change = 1.0
+            new_slope = xp.empty_like(slope)
+            new_intercept = xp.empty_like(intercept)
+            for sl in blocks:
+                y, finite, Yw = load(sl)
+                sb, ib = slope[sl], intercept[sl]
+                r = xp.where(finite, y - (sb[None, :, :] * T + ib[None, :, :]), 0.0)
+                if S is None:
+                    u = r / (robust_c * scale)
+                    w = xp.where(finite & (xp.abs(u) < 1.0), (1.0 - u * u) ** 2, xp.asarray(0.0))
+                    sW, sWT, sWY, sWTT, sWTY = sums(w, Yw)
+                    den = sW * sWTT - sWT * sWT
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        ns = xp.where(den > 0, (sW * sWTY - sWT * sWY) / den, sb)
+                        new_slope[sl] = ns
+                        new_intercept[sl] = xp.where(sW > 0, (sWY - ns * sWT) / xp.maximum(sW, 1e-12), ib)
+                else:
+                    u = xp.where(finite, r / S, 0.0) / (robust_c * scale)
+                    w0 = xp.where(finite, 1.0 / (S * S), 0.0)
+                    w = xp.where(finite & (xp.abs(u) < 1.0), w0 * (1.0 - u * u) ** 2, 0.0)
+                    new_slope[sl], new_intercept[sl] = _weighted_line(sums(w, Yw), nan_scalar)
+            ref = float(to_numpy(xp.nanmax(xp.abs(slope))))
+            rel_change = float(to_numpy(xp.nanmax(xp.abs(new_slope - slope)))) / ref if ref > 0 else 1.0
             slope = xp.where(bad, nan_scalar, new_slope)
             intercept = xp.where(bad, nan_scalar, new_intercept)
             if rel_change < robust_tol:
                 break
-        # Recompute rmse with final slope/intercept
-        pred = slope[None, :, :] * T + intercept[None, :, :]
-        residuals = xp.where(finite, y - pred, nan_scalar)
-        ss_res = xp.nansum(residuals * residuals, axis=0)
-        rmse = xp.where(n > 2, xp.sqrt(ss_res / xp.maximum(n - 2, 1)), nan_scalar)
-        rmse = xp.where(bad, nan_scalar, rmse)
+
+    rmse = xp.full((ny, nx), np.nan)
+    for sl in blocks:
+        y, finite, _ = load(sl)
+        res = xp.where(finite, y - (slope[sl][None, :, :] * T + intercept[sl][None, :, :]), nan_scalar)
+        nb = n[sl]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            rmse[sl] = xp.where(nb > 2, xp.sqrt(xp.nansum(res * res, axis=0) / xp.maximum(nb - 2, 1)), nan_scalar)
+    rmse = xp.where(bad, nan_scalar, rmse)
 
     coords = {k: v for k, v in stack.coords.items() if k != "time"}
     dims = tuple(d for d in stack.dims if d != "time")
+    attrs = {"slope_units": "input_units per second"}
+    if sigma is not None:
+        attrs["weighted"] = "1/epoch_sigma^2"
     return xr.Dataset(
         {
             "slope": (dims, to_numpy(slope)),
@@ -207,8 +237,29 @@ def dh_dt(
             "rmse": (dims, to_numpy(rmse)),
         },
         coords=coords,
-        attrs={"slope_units": "input_units per second"},
+        attrs=attrs,
     )
+
+
+# Element budget per row block of dh_dt's (time, rows, x) temporaries: ~2 GB per float64
+# array. A canon DEM stack runs in one or two blocks; a stack with altimetry passes merged in
+# (thousands of epochs) runs in several, at a fraction of the dense memory.
+DH_DT_BLOCK_ELEMS = 250_000_000
+
+
+def _row_blocks(nt: int, ny: int, nx: int) -> list[slice]:
+    rows = int(max(1, min(ny, DH_DT_BLOCK_ELEMS // max(1, nt * nx))))
+    return [slice(r, min(r + rows, ny)) for r in range(0, ny, rows)]
+
+
+def _weighted_line(s, nan_scalar):
+    """Slope and intercept from weighted sums (sum w, w t, w y, w t^2, w t y)."""
+    sW, sWT, sWY, sWTT, sWTY = s
+    den = sW * sWTT - sWT * sWT
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = xp.where(den > 0, (sW * sWTY - sWT * sWY) / den, nan_scalar)
+        b = xp.where(sW > 0, (sWY - m * sWT) / xp.maximum(sW, 1e-300), nan_scalar)
+    return m, b
 
 
 def gradient(
