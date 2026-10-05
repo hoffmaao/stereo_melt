@@ -90,6 +90,12 @@ def main() -> int:
     ap.add_argument("--mono-v1", action="store_true",
                     help="historical monolithic forward model (flux from observed H)")
     ap.add_argument("--skip-mono", action="store_true")
+    ap.add_argument("--alpha-scale", type=float, default=0.34,
+                    help="factor on the advection parameter in the bridging transfer (0.34 = the E1b twin "
+                         "calibration); ablation knob, see literature/model_map.md")
+    ap.add_argument("--no-bridging", action="store_true",
+                    help="ablation: monolithic fit with the bridging operator off (budget + regularisation only)")
+    ap.add_argument("--label", default="", help="output-name suffix for ablation runs")
     args = ap.parse_args()
 
     t00 = time.time()
@@ -136,7 +142,7 @@ def main() -> int:
     print("[3/6] restored budget (global H_ref)...", flush=True)
     t0 = time.time()
     rb = restored_budget_melt_rate(stack, vx, vy, a_dot=a_dot, floating_mask=floating,
-                                   d=firn, robust_dh_dt=True)
+                                   d=firn, robust_dh_dt=True, alpha_scale=args.alpha_scale)
     print(f"    H_ref {rb.attrs['H_ref_m']:.0f} m  u0 ({rb.attrs['u0x_myr']:.0f}, "
           f"{rb.attrs['u0y_myr']:.0f}) m/yr  band {rb.attrs['band_lam_min_m']:.0f} m",
           flush=True)
@@ -148,7 +154,7 @@ def main() -> int:
     t0 = time.time()
     rbl = restored_budget_melt_rate(stack, vx, vy, a_dot=a_dot, floating_mask=floating,
                                     d=firn, robust_dh_dt=True, n_bins=args.n_bins,
-                                    lift_umax_myr=guard)
+                                    lift_umax_myr=guard, alpha_scale=args.alpha_scale)
     print(f"    bins: {rbl.attrs['bin_geometry']}", flush=True)
     record("restored_local", rbl, t0)
 
@@ -156,7 +162,7 @@ def main() -> int:
     t0 = time.time()
     rblh = restored_budget_melt_rate(stack, vx, vy, a_dot=a_dot, floating_mask=floating,
                                      d=firn, robust_dh_dt=True, n_bins=args.n_bins,
-                                     lift_umax_myr=guard,
+                                     lift_umax_myr=guard, alpha_scale=args.alpha_scale,
                                      estimator=HelmholtzDivergence())
     record("restored_local_helm", rblh, t0)
 
@@ -173,9 +179,10 @@ def main() -> int:
             print(f"    eta field: median {float(eta_field.median()):.2e} Pa s", flush=True)
         mono = budget_bridging_melt_rate(
             stack, vx, vy, a_dot=a_dot, floating_mask=floating, d=firn,
-            robust_dh_dt=True, bridging=True, transfer="flotation",
-            flux_restored=not args.mono_v1,
-            restore_kwargs=(None if args.mono_v1
+            robust_dh_dt=True, bridging=not args.no_bridging, transfer="flotation",
+            alpha_scale=args.alpha_scale,
+            flux_restored=not (args.mono_v1 or args.no_bridging),
+            restore_kwargs=(None if (args.mono_v1 or args.no_bridging)
                             else dict(lift_umax_myr=guard)),
             eta_field=eta_field, n_bins=args.n_bins, lam=ML2_LAM,
             iters=args.mono_iters, converge_tol=1e-9, log_every=50,
@@ -189,7 +196,7 @@ def main() -> int:
                         min_extent_mask=floating.attrs["min_extent_mask"],
                         ml2_lam=ML2_LAM, n_bins=args.n_bins,
                         fluxes_gt_yr=";".join(f"{k}={v:.2f}" for k, v in fluxes.items()))
-    out_nc = config.PROCESSED_DIR / f"pig_melt_bridging_{res_i}m_{args.tag}_{win}.nc"
+    out_nc = config.PROCESSED_DIR / f"pig_melt_bridging_{res_i}m_{args.tag}{args.label}_{win}.nc"
     ds_out.to_netcdf(out_nc)
     print(f"wrote {out_nc}", flush=True)
 
@@ -227,7 +234,7 @@ def main() -> int:
                  label="Δ vs Eulerian (m a⁻¹)")
     fig.suptitle(f"PIG {res_i} m {args.tag} {win} — bridging-aware melt solvers on the "
                  f"production stack ({vel_source})", fontsize=11)
-    out_png = config.FIGURES_DIR / f"melt_bridging_{res_i}m_{args.tag}.png"
+    out_png = config.FIGURES_DIR / f"melt_bridging_{res_i}m_{args.tag}{args.label}.png"
     fig.savefig(out_png, dpi=140, bbox_inches="tight")
     print(f"wrote {out_png}", flush=True)
     print("[done] fluxes (Gt/yr): " + "  ".join(f"{k} {v:.1f}" for k, v in fluxes.items()))
