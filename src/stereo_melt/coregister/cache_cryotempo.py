@@ -72,6 +72,7 @@ import numpy as np
 import pandas as pd
 from pointCollection.data import data as PCData
 
+from ..io.esa_cs2_ftp import esa_client
 from ..io.esa_cs2_https import EsaCryoSatHttpsClient
 from .cryotempo import read_cryotempo_li_granule
 from .cache_cs2 import (
@@ -85,6 +86,7 @@ from .cache_cs2 import (
     filter_cs2_grounded_slow_velocity,
     find_in_window_strips,
 )
+from .strip_selection import FROMFILE_PREFIX, add_dem_id_argument, select_dem_ids
 
 # Remote layout: ``TEMPO_POCA_LI`` (top level = latest baseline) → year →
 # month → region. Swath/EOLIS lives under ``TEMPO_SWATH_*`` and is NOT POCA.
@@ -329,7 +331,7 @@ def prefetch_cryotempo_granules(
     half_window = pd.Timedelta(days=time_window_days)
     totals = {"nc_have": 0, "nc_dl": 0, "nc_match": 0, "bytes_nc": 0}
 
-    client = EsaCryoSatHttpsClient(timeout=120)
+    client = esa_client(timeout=120)   # FTP-TLS by default (io.esa_cs2_ftp)
     n_workers = max(1, min(workers, len(months)))
     t_pool_start = time.monotonic()
     with ThreadPoolExecutor(max_workers=n_workers,
@@ -506,9 +508,9 @@ def cache_one_strip(
 
 
 def _build_argparser(description: str) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=description)
+    p = argparse.ArgumentParser(description=description, fromfile_prefix_chars=FROMFILE_PREFIX)
     p.add_argument("--limit", type=int, default=None)
-    p.add_argument("--dem-id", type=str, default=None)
+    add_dem_id_argument(p)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--time-window", type=int, default=None,
                    help="±N day temporal half-window for TDP_LI-strip matching "
@@ -619,10 +621,7 @@ def run_cache_cryotempo_main(
              f"velocity-tightened window)" if eff_budget is not None
              else "hard slow<10 m/yr cut (legacy)"))
 
-    if args.dem_id is not None:
-        todo = [(p, t) for p, t in todo if p.stem == args.dem_id]
-        if not todo:
-            raise SystemExit(f"--dem-id {args.dem_id!r} not in window")
+    todo = select_dem_ids(todo, args.dem_id)
     if args.limit is not None:
         todo = todo[: args.limit]
 

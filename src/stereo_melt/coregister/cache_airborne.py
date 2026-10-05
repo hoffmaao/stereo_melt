@@ -52,6 +52,7 @@ from ..io.nsidc_cmr import (
     make_session,
     query_nsidc_granules,
 )
+from .strip_selection import FROMFILE_PREFIX, add_dem_id_argument, select_dem_ids
 
 
 _DATE_RE = re.compile(r"_(\d{8})_")
@@ -517,9 +518,9 @@ def cache_one_strip_airborne(
 
 
 def _build_argparser(description: str) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=description)
+    p = argparse.ArgumentParser(description=description, fromfile_prefix_chars=FROMFILE_PREFIX)
     p.add_argument("--limit", type=int, default=None)
-    p.add_argument("--dem-id", type=str, default=None)
+    add_dem_id_argument(p)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--time-window", type=int, default=90,
                    help="±N day temporal half-window for airborne-lidar match")
@@ -594,10 +595,7 @@ def run_cache_airborne_main(
 
     todo = find_in_window_strips(strips_dir, start_time, end_time, aoi_polygon=aoi_polygon)
     print(f"Found {len(todo)} strips to consider for {source.upper()} caching.")
-    if args.dem_id is not None:
-        todo = [(p, t) for p, t in todo if p.stem == args.dem_id]
-        if not todo:
-            raise SystemExit(f"--dem-id {args.dem_id!r} not in window")
+    todo = select_dem_ids(todo, args.dem_id)
     if args.limit is not None:
         todo = todo[: args.limit]
 

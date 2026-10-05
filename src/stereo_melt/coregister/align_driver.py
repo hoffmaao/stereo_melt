@@ -47,6 +47,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from .strip_selection import FROMFILE_PREFIX, add_dem_id_argument, select_dem_ids
+
 DATE_RE = re.compile(r"_(\d{8})_")
 
 # Conservative planning number for the disk-budget printout: slim-format
@@ -191,11 +193,10 @@ def align_one(
 
 def _build_argparser(description: str, basin: str,
                      default_cs2_source: str) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=description)
+    p = argparse.ArgumentParser(description=description, fromfile_prefix_chars=FROMFILE_PREFIX)
     p.add_argument("--limit", type=int, default=None,
                    help="Process at most N strips (smoke test).")
-    p.add_argument("--dem-id", type=str, default=None,
-                   help="Process only the strip with this dem_id.")
+    add_dem_id_argument(p)
     p.add_argument("--parallel", type=int, default=1,
                    help="Number of strips to align in parallel (default 1 = serial).")
     p.add_argument("--control", type=str, default="is2", choices=CONTROL_CHOICES,
@@ -448,10 +449,7 @@ def run_align_strips_main(
         todo = kept
         print(f"After control-coverage filter: {len(todo)} strips to align.")
 
-    if args.dem_id is not None:
-        todo = [(p, t) for p, t in todo if p.stem == args.dem_id]
-        if not todo:
-            raise SystemExit(f"--dem-id {args.dem_id!r} not in unaligned set")
+    todo = select_dem_ids(todo, args.dem_id, "set to align (unaligned, reaching grounded ice, with control)")
     if args.limit is not None:
         todo = todo[: args.limit]
 

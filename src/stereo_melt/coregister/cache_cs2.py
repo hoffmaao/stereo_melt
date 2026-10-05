@@ -49,7 +49,9 @@ from pyproj import Transformer
 from scipy.ndimage import gaussian_filter
 from shapely.geometry import box
 
+from ..io.esa_cs2_ftp import esa_client
 from ..io.esa_cs2_https import EsaCryoSatHttpsClient
+from .strip_selection import FROMFILE_PREFIX, add_dem_id_argument, select_dem_ids
 
 DATE_RE = re.compile(r"_(\d{8})_")
 HDR_TIME_RE = re.compile(r"_(\d{8})T(\d{6})_(\d{8})T(\d{6})_")
@@ -570,7 +572,7 @@ def prefetch_cs2_sarin_granules(
     totals = {"hdr_have": 0, "hdr_dl": 0, "nc_have": 0, "nc_dl": 0, "nc_match": 0,
               "bytes_hdr": 0, "bytes_nc": 0}
 
-    client = EsaCryoSatHttpsClient(timeout=60)
+    client = esa_client(timeout=60)   # FTP-TLS by default (io.esa_cs2_ftp)
     n_workers = max(1, min(workers, len(months)))
     t_pool_start = time.monotonic()
     with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="cs2hdr") as ex:
@@ -794,9 +796,9 @@ def cache_one_strip(
 
 
 def _build_argparser(description: str) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=description)
+    p = argparse.ArgumentParser(description=description, fromfile_prefix_chars=FROMFILE_PREFIX)
     p.add_argument("--limit", type=int, default=None)
-    p.add_argument("--dem-id", type=str, default=None)
+    add_dem_id_argument(p)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--time-window", type=int, default=90,
                    help="±N day temporal half-window for CS2-strip matching")
@@ -904,10 +906,7 @@ def run_cache_cs2_main(
     print(f"Window {start_time} .. {end_time}")
     print(f"Found {len(todo)} strips to consider for CS2 caching.")
 
-    if args.dem_id is not None:
-        todo = [(p, t) for p, t in todo if p.stem == args.dem_id]
-        if not todo:
-            raise SystemExit(f"--dem-id {args.dem_id!r} not in window")
+    todo = select_dem_ids(todo, args.dem_id)
     if args.limit is not None:
         todo = todo[: args.limit]
 

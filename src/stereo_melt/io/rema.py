@@ -861,3 +861,109 @@ def apply_pgc_quality_mask(
     if nodata is not None:
         dem[dem == nodata] = _np.nan
     return (dem, keep) if return_mask else dem
+
+
+# ---------------------------------------------------------------------------
+# PGC STAC catalog (the only index that carries the 2024 release)
+# ---------------------------------------------------------------------------
+
+PGC_STAC_API = "https://stac.pgc.umn.edu/api/v1"
+"""PGC's STAC API. The 2024 annual release -- PGC's last -- added strips from
+calendar 2024 and earlier that the static s2s041 index used by
+:func:`list_rema_strips` does not list (its ``acqdate1`` stops at 2024-01-09).
+Its ids drop the ``_lsf`` tag for some strips (``..._2m_seg1``); match strips
+across the two indexes on (pair name, segment)."""
+
+
+def strip_pair_seg(dem_id: str):
+    r"""``(pairname, segment)`` of a SETSM strip id, with or without the ``_lsf`` tag."""
+    import re
+    m = re.search(r"SETSM_s2s041_(\w+?_\d{8}_[0-9A-F]+_[0-9A-F]+)_2m(?:_lsf)?_seg(\d+)", str(dem_id))
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def list_rema_strips_stac(polygon, start: str, end: str, *, min_overlap_km2: float = 5.0,
+                          collection: str = "rema-strips-s2s041-2m", timeout: int = 120):
+    r"""Strips in PGC's STAC catalog overlapping ``polygon`` (EPSG:3031) by ``min_overlap_km2``.
+
+    ``start``/``end`` are ISO dates (inclusive). Returns a GeoDataFrame
+    (EPSG:3031) with ``dem_id`` (the STAC id), ``acqdate``, ``geocell``,
+    ``overlap_km2``, ``is_lsf`` and the ``dem``/``bitmask``/``matchtag``/``mdf``/
+    ``readme`` asset URLs, sorted by date.
+    """
+    import requests
+    from pyproj import Transformer
+    from shapely.geometry import shape
+    from shapely.ops import transform
+    to4326 = Transformer.from_crs("EPSG:3031", "EPSG:4326", always_xy=True).transform
+    to3031 = Transformer.from_crs("EPSG:4326", "EPSG:3031", always_xy=True).transform
+    lon_lat = transform(to4326, polygon)
+    body = {"collections": [collection], "bbox": list(lon_lat.bounds),
+            "datetime": f"{start}T00:00:00Z/{end}T23:59:59Z", "limit": 1000}
+    url, feats = f"{PGC_STAC_API}/search", []
+    while url:
+        r = requests.post(url, json=body, timeout=timeout)
+        r.raise_for_status()
+        j = r.json()
+        feats += j.get("features", [])
+        nxt = [lk for lk in j.get("links", []) if lk.get("rel") == "next"]
+        if not nxt:
+            break
+        url, body = nxt[0]["href"], nxt[0].get("body", body)
+    rows = []
+    for f in feats:
+        geom = transform(to3031, shape(f["geometry"]))
+        ov = geom.intersection(polygon).area / 1e6
+        if ov < min_overlap_km2:
+            continue
+        p, a = f["properties"], f["assets"]
+        rows.append({"dem_id": f["id"], "acqdate": pd.Timestamp(p["datetime"]).tz_localize(None),
+                     "geocell": p.get("pgc:geocell"), "is_lsf": p.get("pgc:is_lsf"), "overlap_km2": ov,
+                     "dem": a["dem"]["href"], "bitmask": a.get("mask", {}).get("href"),
+                     "matchtag": a.get("matchtag", {}).get("href"), "mdf": a.get("metadata", {}).get("href"),
+                     "readme": a.get("readme", {}).get("href"), "geometry": geom})
+    if not rows:
+        return gpd.GeoDataFrame(columns=["dem_id", "geometry"], geometry="geometry", crs="EPSG:3031")
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:3031").sort_values("acqdate").reset_index(drop=True)
+
+
+def download_stac_strips(gdf, output_dir, *, skip_pair_segs=(), companions=("matchtag", "bitmask", "mdf", "readme")):
+    r"""Download STAC-listed strips the same way :func:`download_rema_strips` does.
+
+    The DEM goes through :func:`pdemtools.load.from_fpath` with its bitmask
+    applied and is written as ``<dem_id>.tif`` (ZSTD), exactly as the
+    index-based download writes it; companions land under the names
+    :func:`download_rema_quality_files` uses. Strips whose (pair name,
+    segment) is in ``skip_pair_segs`` -- held already, under either id form --
+    and files already on disk are skipped. Returns the ids downloaded.
+    """
+    import urllib.request
+    if gdf is None or gdf.empty:
+        return []
+    os.makedirs(output_dir, exist_ok=True)
+    skip = set(skip_pair_segs)
+    done = []
+    for i, row in gdf.reset_index(drop=True).iterrows():
+        if strip_pair_seg(row.dem_id) in skip:
+            continue
+        local = os.path.join(output_dir, f"{row.dem_id}.tif")
+        if not os.path.exists(local):
+            try:
+                print(f"[{i + 1}/{len(gdf)}] {row.dem_id} ({row.acqdate:%Y-%m-%d}, {row.overlap_km2:.0f} km2)", flush=True)
+                dem = pdt.load.from_fpath(row.dem, None, row.bitmask)
+                dem.compute()
+                dem.rio.to_raster(local + ".part", compress="ZSTD", predictor=3, zlevel=1, driver="GTiff")
+                os.replace(local + ".part", local)
+                done.append(row.dem_id)
+            except Exception as exc:  # noqa: BLE001 - one bad strip must not stop the fetch
+                print(f"  FAILED {row.dem_id}: {exc}", flush=True)
+                continue
+        for kind in companions:
+            href = row.get(kind)
+            dest = _quality_local(output_dir, row.dem_id, kind)
+            if href and not os.path.exists(dest):
+                try:
+                    urllib.request.urlretrieve(href, dest)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  {kind} FAILED for {row.dem_id}: {exc}", flush=True)
+    return done

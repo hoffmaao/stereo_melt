@@ -74,7 +74,15 @@ STRIP_SOURCES: list[tuple["Path", str]] = [
     (ASP_IS2CTEMPOATMLVIS_ROOT / "asp_aligned", "is2ctempoatmlvis"),  # IS2 era 2018-10 → 2023-12
     (ASP_CTEMPOATMLVIS_ROOT / "asp_aligned", "ctempoatmlvis"),        # pre-IS2 2010-12 → 2018-04
 ]
-if os.environ.get("PIG_SOURCES", "").lower() == "nocorr":
+# Strips added 2026-10-03 from PGC's STAC catalog (pig.fetch_strips PIG_FETCH_STAC=1),
+# aligned with their era's production flags into one root (pig/scripts/align_stac_strips.sh).
+# Opt-in via PIG_SOURCES=stac; PIG_SOURCES takes a comma list (e.g. stac,nocorr), and
+# aligned roots precede nocorr so an aligned granule always wins.
+ASP_STAC_ROOT = BASIN_DIR / "data" / "ASP_stac"
+_EXTRA_SOURCES = {s.strip() for s in os.environ.get("PIG_SOURCES", "").lower().split(",") if s.strip()}
+if "stac" in _EXTRA_SOURCES:
+    STRIP_SOURCES.append((ASP_STAC_ROOT / "asp_aligned", "stac"))
+if "nocorr" in _EXTRA_SOURCES:
     STRIP_SOURCES.append((ASP_NOCORR_ALIGNED_DIR, "nocorr"))
 # Dense-tie (Option-B two-stage) re-alignment root — step 5 of
 # literature/plan_alignment.md. Every production-aligned strip in STRIP_SOURCES

@@ -16,7 +16,7 @@ Run:
 
     python -m pig.cache_icesat2                  # all in-window strips
     python -m pig.cache_icesat2 --overwrite      # refresh every strip
-    python -m pig.cache_icesat2 --dem-id <id>    # single strip
+    python -m pig.cache_icesat2 --dem-id <id> [<id> ...]   # these strips (@FILE: one id per line)
     python -m pig.cache_icesat2 --limit 3        # smoke test first 3
 """
 
@@ -39,6 +39,7 @@ import pandas as pd
 from shapely.geometry import shape
 
 from stereo_melt.coregister.reference import download_icesat2_data
+from stereo_melt.coregister.strip_selection import FROMFILE_PREFIX, add_dem_id_argument, select_dem_ids
 
 from pig import config
 
@@ -137,11 +138,10 @@ def cache_one(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, fromfile_prefix_chars=FROMFILE_PREFIX)
     parser.add_argument("--limit", type=int, default=None,
                         help="Process at most N strips (smoke test).")
-    parser.add_argument("--dem-id", type=str, default=None,
-                        help="Process only the strip with this dem_id.")
+    add_dem_id_argument(parser)
     parser.add_argument("--overwrite", action="store_true",
                         help="Refresh cache entries even if they already exist.")
     args = parser.parse_args()
@@ -165,10 +165,7 @@ def main() -> None:
     print(f"Window {config.START_TIME} .. {config.END_TIME}")
     print(f"Found {len(todo)} strips to consider for IS2 caching.")
 
-    if args.dem_id is not None:
-        todo = [(p, t) for p, t in todo if p.stem == args.dem_id]
-        if not todo:
-            raise SystemExit(f"--dem-id {args.dem_id!r} not in window")
+    todo = select_dem_ids(todo, args.dem_id)
     if args.limit is not None:
         todo = todo[: args.limit]
 
