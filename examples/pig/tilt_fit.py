@@ -155,36 +155,11 @@ def plot_tilt_params(params: xr.Dataset, control: xr.DataArray, out_path: Path) 
 # --------------------------------------------------------------------------
 
 
-def main(
-    res_override: float | None = None,
-    tag: str | None = None,
-    pre_is2_asp: str | None = None,
-    is2_asp: str | None = None,
-) -> None:
-    config.ensure_output_dirs()
-
-    if res_override is not None:
-        stack_prefix = f"pig_stack_{int(round(res_override))}m"
-        out_suffix = f"_{int(round(res_override))}m"
-    else:
-        stack_prefix = "pig_stack"
-        out_suffix = ""
-    if tag:
-        stack_prefix += f"_{tag}"
-        out_suffix += f"_{tag}"
-    if pre_is2_asp:
-        variant = pre_is2_asp.lstrip("_")
-        config.STRIP_SOURCES = [
-            config.STRIP_SOURCES[0],
-            (config.BASIN_DIR / "data" / f"ASP_{variant}" / "asp_aligned", variant),
-        ] + config.STRIP_SOURCES[2:]
-    if is2_asp:
-        variant = is2_asp.lstrip("_")
-        config.STRIP_SOURCES = [
-            (config.BASIN_DIR / "data" / f"ASP_{variant}" / "asp_aligned", variant),
-            config.STRIP_SOURCES[1],
-        ] + config.STRIP_SOURCES[2:]
-
+def prepare_tilt_inputs(stack_prefix: str) -> dict:
+    """Stage 5a-5c and the tilt LSQ inputs: the corrected stack (tide + IBE, MDT, geoid),
+    the static-control mask, the observation domain, per-epoch Ez and the P3 offset-only
+    flags, plus the PIG_TILT_* settings. Shared by :func:`main` and the epoch-graph driver
+    (``pig.build_epoch_graph``), so both fit exactly the same problem."""
     print("Loading raw stack...")
     stack, src_path = _load_raw_stack(stack_prefix=stack_prefix)
     print(f"  loaded {src_path.name}")
@@ -386,6 +361,45 @@ def main(
                       "demoted on a same-date strip's alignment")
     except Exception as exc:
         print(f"  P3 offset-only gate skipped: {exc}")
+    return dict(stack=stack, src_path=src_path, control=control, obs_domain=obs_domain,
+                Ez=Ez_per_epoch, offset_only=offset_only, dhdt_smooth=dhdt_smooth,
+                irls_max=irls_max)
+
+
+def main(
+    res_override: float | None = None,
+    tag: str | None = None,
+    pre_is2_asp: str | None = None,
+    is2_asp: str | None = None,
+) -> None:
+    config.ensure_output_dirs()
+
+    if res_override is not None:
+        stack_prefix = f"pig_stack_{int(round(res_override))}m"
+        out_suffix = f"_{int(round(res_override))}m"
+    else:
+        stack_prefix = "pig_stack"
+        out_suffix = ""
+    if tag:
+        stack_prefix += f"_{tag}"
+        out_suffix += f"_{tag}"
+    if pre_is2_asp:
+        variant = pre_is2_asp.lstrip("_")
+        config.STRIP_SOURCES = [
+            config.STRIP_SOURCES[0],
+            (config.BASIN_DIR / "data" / f"ASP_{variant}" / "asp_aligned", variant),
+        ] + config.STRIP_SOURCES[2:]
+    if is2_asp:
+        variant = is2_asp.lstrip("_")
+        config.STRIP_SOURCES = [
+            (config.BASIN_DIR / "data" / f"ASP_{variant}" / "asp_aligned", variant),
+            config.STRIP_SOURCES[1],
+        ] + config.STRIP_SOURCES[2:]
+
+    inp = prepare_tilt_inputs(stack_prefix)
+    stack, control, obs_domain = inp["stack"], inp["control"], inp["obs_domain"]
+    Ez_per_epoch, offset_only = inp["Ez"], inp["offset_only"]
+    dhdt_smooth, irls_max = inp["dhdt_smooth"], inp["irls_max"]
     print("Fitting per-epoch residual tilts (Shean 2019 / Smith ndinterp.py-style)...")
     print(f"  tilt-plane priors: Ex={config.TILT_EX:.3g} Ey={config.TILT_EY:.3g} m/m "
           "(config.TILT_EX/EY; control-residual calibration 2026-09-02)")
