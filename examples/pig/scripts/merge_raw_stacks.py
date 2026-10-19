@@ -27,18 +27,26 @@ from stereo_melt.stack import load_stack, save_stack
 
 W = f"{config.START_TIME}_{config.END_TIME}"
 
+RES = 250                       # grid resolution (m) in file names; --res sets it
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tags", nargs="+", required=True, help="raw stack tags (pig_stack_250m_<tag>_<window>.nc)")
+    ap.add_argument("--tags", nargs="+", required=True, help="raw stack tags (pig_stack_250m_<tag>_<window>.nc); "
+                    "<tag>@<start>_<end> reads a stack built in another window (e.g. the 2024 strips alone)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--link-tag", default="is2ctempo_sheltilt_qcey",
                     help="tag whose altimetry stacks and min-extent mask the new tag links to")
+    ap.add_argument("--link-window", default=None, help="window of --link-tag's min-extent mask (default this one)")
+    ap.add_argument("--res", type=int, default=250, help="grid resolution (m) in the stack/graph file names")
     args = ap.parse_args()
+    global RES
+    RES = args.res
     parts, seen = [], set()
     ref = None
-    for tag in args.tags:
-        st = load_stack(config.PROCESSED_DIR / f"pig_stack_250m_{tag}_{W}.nc")
+    for spec in args.tags:
+        tag, _, win = spec.partition("@")
+        st = load_stack(config.PROCESSED_DIR / f"pig_stack_{RES}m_{tag}_{win or W}.nc")
         if ref is None:
             ref = st
         elif not (np.array_equal(st.x.values, ref.x.values) and np.array_equal(st.y.values, ref.y.values)):
@@ -53,12 +61,12 @@ def main() -> int:
     out = xr.concat(parts, dim="time").sortby("time")
     out.attrs.update(ref.attrs)
     out.attrs["merged_from"] = ", ".join(args.tags)
-    dst = config.PROCESSED_DIR / f"pig_stack_250m_{args.out}_{W}.nc"
+    dst = config.PROCESSED_DIR / f"pig_stack_{RES}m_{args.out}_{W}.nc"
     save_stack(out, dst)
     print(f"wrote {dst.name}: {out.sizes['time']} epochs "
           f"({dict(zip(*np.unique(out.source_variant.values.astype(str), return_counts=True)))})", flush=True)
-    links = {f"pig_min_extent_250m_{args.out}_{W}.nc": f"pig_min_extent_250m_{args.link_tag}_{W}.nc"}
-    for f in config.PROCESSED_DIR.glob(f"pig_altstack_250m_{args.link_tag}_*.nc"):
+    links = {f"pig_min_extent_{RES}m_{args.out}_{W}.nc": f"pig_min_extent_{RES}m_{args.link_tag}_{args.link_window or W}.nc"}
+    for f in config.PROCESSED_DIR.glob(f"pig_altstack_{RES}m_{args.link_tag}_*.nc"):
         links[f.name.replace(args.link_tag, args.out, 1)] = f.name
     for name, target in links.items():
         link = config.PROCESSED_DIR / name

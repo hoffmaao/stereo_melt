@@ -186,10 +186,13 @@ TIDE_MODEL_DIR = MAIN_DIR
 SHELF = "PineIsland"
 # Start extended back to 2010 so pre-IS2 ATM/LVIS-aligned strips
 # (ASP_is2atmlvis/asp_aligned/) can be folded in alongside the IS2/CS2 era.
-# End is the s2s041 strip-index ceiling (acqdate1 max = 2024-01-09); extend
-# once a newer REMA index release lands.
-START_TIME = "2010-01-01"
-END_TIME = "2024-01-10"
+# End is the s2s041 strip-index ceiling (acqdate1 max = 2024-01-09). PGC's
+# 2024 release (STAC only, its last) runs past it: PIG_END_TIME=2025-01-01
+# opts a run into the extended window (new files carry the window in their
+# names, so canon products are untouched); PIG_START_TIME likewise, e.g. to
+# stack only the 2024 strips before merging them onto the full record.
+START_TIME = os.environ.get("PIG_START_TIME", "2010-01-01")
+END_TIME = os.environ.get("PIG_END_TIME", "2024-01-10")
 
 # Target grid
 RES = 25  # meters

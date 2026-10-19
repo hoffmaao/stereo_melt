@@ -75,6 +75,8 @@ ALT_MODELS = {
 RADAR_MODEL = NodeModel(plane=False, ez=10.0 / R, obs_sigma=40.0 / R, group_sigma=30.0 / R)
 FIRN_FIELD = {"spacing": 5000.0, "sigma": 3.0, "smooth_sigma": 1.5}
 
+RES = 250                       # grid resolution (m) in file names; --res sets it
+
 
 def pre_tilt_inputs(tag: str, corrected_tag: str | None = None):
     """Pre-tilt stack, saved tilt params and the rebuilt static-control mask of a tilt run.
@@ -83,8 +85,8 @@ def pre_tilt_inputs(tag: str, corrected_tag: str | None = None):
     """
     from stereo_melt.coregister.tilt import build_static_area_polygon_mask, build_static_control_mask
     from stereo_melt.stack import load_stack
-    corr = load_stack(config.PROCESSED_DIR / f"pig_stack_250m_{corrected_tag or tag}_tilt_corrected_{W}.nc").load()
-    params = xr.open_dataset(config.PROCESSED_DIR / f"pig_tilt_params_250m_{tag}_{W}.nc").load()
+    corr = load_stack(config.PROCESSED_DIR / f"pig_stack_{RES}m_{corrected_tag or tag}_tilt_corrected_{W}.nc").load()
+    params = xr.open_dataset(config.PROCESSED_DIR / f"pig_tilt_params_{RES}m_{tag}_{W}.nc").load()
     if not np.array_equal(corr.time.values, params.time.values):
         raise ValueError("tilt-corrected stack and tilt params disagree on epochs")
     X, Y = np.meshgrid(corr.x.values, corr.y.values)
@@ -184,12 +186,12 @@ def write_corrected_stack(stack, nodes, labels, tag: str, label: str, gauge: boo
     corr.attrs["corrections"] = (str(corr.attrs.get("corrections", "")) + f"; epoch-graph datums ({label})"
                                  + ("; IRLS-rejected cells blanked" if suffix else ""))
     new_tag = f"{tag}_graph_{label}{suffix}"
-    f = config.PROCESSED_DIR / f"pig_stack_250m_{new_tag}_tilt_corrected_{W}.nc"
+    f = config.PROCESSED_DIR / f"pig_stack_{RES}m_{new_tag}_tilt_corrected_{W}.nc"
     save_stack(corr, f)
-    link = config.PROCESSED_DIR / f"pig_min_extent_250m_{new_tag}_{W}.nc"
-    own = config.PROCESSED_DIR / f"pig_min_extent_250m_{tag}_{W}.nc"
+    link = config.PROCESSED_DIR / f"pig_min_extent_{RES}m_{new_tag}_{W}.nc"
+    own = config.PROCESSED_DIR / f"pig_min_extent_{RES}m_{tag}_{W}.nc"
     if not link.exists():                                   # calving geometry: the tag's own mask, else canon's
-        os.symlink(own if own.exists() else config.PROCESSED_DIR / f"pig_min_extent_250m_{TAG}_{W}.nc", link)
+        os.symlink(own if own.exists() else config.PROCESSED_DIR / f"pig_min_extent_{RES}m_{TAG}_{W}.nc", link)
     print(f"  wrote {f.name} (tag {new_tag})", flush=True)
 
 
@@ -227,7 +229,7 @@ def altimetry_epochs(pre: xr.DataArray, tag: str, sources):
     from stereo_melt import altimetry_stack as alt
     parts = []
     for src in sources:
-        files = sorted(config.PROCESSED_DIR.glob(f"pig_altstack_250m_{tag}_{src}_[0-9]*.nc"))
+        files = sorted(config.PROCESSED_DIR.glob(f"pig_altstack_{RES}m_{tag}_{src}_[0-9]*.nc"))
         a = xr.concat([load_basin_stack_file(f) for f in files], dim="time").sortby("time")
         a = a.sel(time=slice(np.datetime64(config.START_TIME), np.datetime64(config.END_TIME)))
         _, uniq = np.unique(a.dem_id.values, return_index=True)
@@ -338,7 +340,10 @@ def main() -> int:
     ap.add_argument("--retime-tides", action="store_true",
                     help="with --from-raw: re-evaluate the strips' tide + IBE at their acquisition times "
                          "(scripts.retime_strip_tides) instead of the 00:00 stamps stage 5a uses; tag suffix _tidetime")
+    ap.add_argument("--res", type=int, default=250, help="grid resolution (m) in the stack/graph file names")
     args = ap.parse_args()
+    global RES
+    RES = args.res
     t0 = time.time()
     sources = [s for s in args.alt_sources.split(",") if s]
     if args.mode == "tilt" and (args.radar or args.alt_sources != "is2,eolis" or args.replane):
@@ -353,10 +358,10 @@ def main() -> int:
     if args.retime_tides and not args.from_raw:
         raise SystemExit("--retime-tides applies to --from-raw (otherwise pass the re-timed stack as --corrected-tag)")
     tag = (args.corrected_tag or args.tag) + ("_tidetime" if args.retime_tides else "")
-    out = config.PROCESSED_DIR / f"pig_epoch_graph_250m_{tag}_{label}"
+    out = config.PROCESSED_DIR / f"pig_epoch_graph_{RES}m_{tag}_{label}"
     if args.from_raw:
         from pig.tilt_fit import prepare_tilt_inputs
-        inp = prepare_tilt_inputs(f"pig_stack_250m_{args.tag}")
+        inp = prepare_tilt_inputs(f"pig_stack_{RES}m_{args.tag}")
         pre, control, params = inp["stack"], np.asarray(inp["control"], bool), None
         if args.retime_tides:
             from pig.scripts.retime_strip_tides import retime
@@ -386,7 +391,7 @@ def main() -> int:
         sv = stack.source_variant.values.astype(str)
         labels = np.where(np.isin(sv, sources), sv, "strip")
         models = {"strip": strip_model, **{s: ALT_MODELS[s] for s in sources}}
-        floating = np.asarray(apply_min_extent(load_floating_mask(stack), f"_250m_{args.tag}",
+        floating = np.asarray(apply_min_extent(load_floating_mask(stack), f"_{RES}m_{args.tag}",
                                                str(config.START_TIME), str(config.END_TIME)), bool)
         domain = control | floating
         scale_by = "source"

@@ -72,15 +72,19 @@ LVIS_DIR = config.MAIN_DIR / "data" / "LVIS" / "granules"
 CTEMPO_DIR = config.MAIN_DIR / "data" / "CS2" / "tempo_li"
 IS2_GRID_DIR = config.BASIN_DIR / "data" / "IS2_grid"
 
+RES = 250                       # grid resolution (m) in file names; --res sets it
+
 
 def months(start: str, end: str) -> list[tuple[int, int]]:
     p = pd.period_range(start, end, freq="M")
     return [(q.year, q.month) for q in p]
 
 
-def dem_grid(tag: str):
-    """x, y of the tilt-corrected DEM stack the altimetry must land on."""
-    path = config.PROCESSED_DIR / f"pig_stack_250m_{tag}_tilt_corrected_{config.START_TIME}_{config.END_TIME}.nc"
+def dem_grid(tag: str, path=None):
+    """x, y of the tilt-corrected DEM stack the altimetry must land on (``path`` overrides the window's stack, e.g.
+    the canon stack's grid for passes past its window)."""
+    path = Path(path) if path else (config.PROCESSED_DIR
+                                    / f"pig_stack_{RES}m_{tag}_tilt_corrected_{config.START_TIME}_{config.END_TIME}.nc")
     ds = xr.open_dataset(path)
     return ds.x.values.astype(float), ds.y.values.astype(float), path
 
@@ -258,7 +262,7 @@ def tide_test(raw: xr.DataArray, pass_tide: pd.DataFrame, tag: str) -> None:
     the positive control, read 0.25 that way.)
     """
     from pig.run_melt import load_stack
-    dem = load_stack(f"pig_stack_250m_{tag}")
+    dem = load_stack(f"pig_stack_{RES}m_{tag}")
     _, diag = alt.reference_passes(raw, dem, min_shared=200)
     off = pd.Series(diag.offset.values, index=[str(d) for d in diag.dem_id.values]).dropna()
     per = pass_tide.join(off.rename("dep"), how="inner")
@@ -334,16 +338,21 @@ def main() -> int:
     ap.add_argument("--start", default="2010-12")
     ap.add_argument("--end", default="2024-01")
     ap.add_argument("--tag", default=TAG)
+    ap.add_argument("--grid", default=None, help="stack file whose x/y grid to use (default: the tag's tilt-corrected "
+                    "stack in the config window)")
     ap.add_argument("--jobs", type=int, default=4, help="parallel FTP sessions")
     ap.add_argument("--max-uncertainty", type=float, default=None)
     ap.add_argument("--no-tide-ibe", action="store_true", help="the product already removes tide + IBE")
     ap.add_argument("--tide-test", action="store_true", help="run the tide-status regression and stop")
     ap.add_argument("--pair-test", action="store_true", help="run the crossover (pass-pair) tide test and stop")
     ap.add_argument("--fetch-only", action="store_true")
+    ap.add_argument("--res", type=int, default=250, help="grid resolution (m) in the stack/graph file names")
     args = ap.parse_args()
+    global RES
+    RES = args.res
     t0 = time.time()
 
-    gx, gy, grid_src = dem_grid(args.tag)
+    gx, gy, grid_src = dem_grid(args.tag, args.grid)
     pad = 5_000.0
     bbox = (gx.min() - pad, gx.max() + pad, gy.min() - pad, gy.max() + pad)
     mlist = months(args.start, args.end)
@@ -418,7 +427,7 @@ def main() -> int:
                        tide_ibe="not applied (product)" if args.no_tide_ibe else "CATS2008 + ERA5 IBE per point",
                        grid_from=grid_src.name)
     sfx = "_notide" if args.no_tide_ibe else ""
-    out = config.PROCESSED_DIR / f"pig_altstack_250m_{args.tag}_{args.source}{sfx}_{args.start}_{args.end}.nc"
+    out = config.PROCESSED_DIR / f"pig_altstack_{RES}m_{args.tag}_{args.source}{sfx}_{args.start}_{args.end}.nc"
     save_stack(stack, out)
     print(f"wrote {out}  ({time.time() - t0:.0f}s)", flush=True)
     return 0

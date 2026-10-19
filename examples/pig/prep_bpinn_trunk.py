@@ -60,6 +60,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", default="is2ctempo_sheltilt_qcey")
     ap.add_argument("--pad", type=int, default=8)
+    ap.add_argument("--window-tag", default=None,
+                    help="take the window from this tag's run_melt product (default --tag); use the canon tag to "
+                         "fit another stack on the canon window")
     args = ap.parse_args()
     W = f"{config.START_TIME}_{config.END_TIME}"
     tag = args.tag
@@ -75,8 +78,9 @@ def main() -> int:
     firn = firn if isinstance(firn, xr.DataArray) else xr.DataArray(np.asarray(firn), coords={"y": stack.y, "x": stack.x}, dims=("y", "x"))
 
     # window: largest connected strong-melt patch of the canon Eulerian product
-    prod = xr.open_dataset(config.RESULTS_DIR / f"pig_melt_250m_{tag}_{W}.nc")
-    _check_grid(f"run_melt product pig_melt_250m_{tag}_{W}.nc", prod, stack, tag, W)
+    wtag = args.window_tag or tag
+    prod = xr.open_dataset(config.RESULTS_DIR / f"pig_melt_250m_{wtag}_{W}.nc")
+    _check_grid(f"run_melt product pig_melt_250m_{wtag}_{W}.nc", prod, stack, tag, W)
     e = prod.melt_rate_eulerian.values
     v = np.where(np.isfinite(e), e, 0.0)
     w = np.isfinite(e).astype(float)
@@ -111,7 +115,15 @@ def main() -> int:
     _check_grid(f"bridging product pig_melt_bridging_250m_{tag}_{W}.nc", brid, stack, tag, W)
     for k in ("eulerian", "monolithic_v2", "restored_local_helm"):
         bench[f"bench_{k}"] = brid[k].values[r0:r1, c0:c1]
-    bench["bench_lagrangian"] = prod.melt_rate_lagrangian.values[r0:r1, c0:c1]
+    own = config.RESULTS_DIR / f"pig_melt_250m_{tag}_{W}.nc"
+    draft = config.PROCESSED_DIR / f"pig_accretion_draft_250m_{tag}_lagrangian_full.nc"
+    if own.exists():
+        lag = xr.open_dataset(own).melt_rate_lagrangian
+    else:                                  # no run_melt product for this tag: the harness's Lagrangian path run
+        lag = xr.open_dataset(draft).melt_rate
+        print(f"Lagrangian benchmark from {draft.name}")
+    _check_grid("Lagrangian benchmark", lag.to_dataset(name="m"), stack, tag, W)
+    bench["bench_lagrangian"] = lag.values[r0:r1, c0:c1]
     out = Path(config.RESULTS_DIR) / "bpinn" / f"trunk_{tag}.npz"
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, H_obs=Hv, x=h.x.values, y=h.y.values, t_yr=t_yr,
