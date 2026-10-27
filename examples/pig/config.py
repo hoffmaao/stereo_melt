@@ -79,11 +79,25 @@ STRIP_SOURCES: list[tuple["Path", str]] = [
 # Opt-in via PIG_SOURCES=stac; PIG_SOURCES takes a comma list (e.g. stac,nocorr), and
 # aligned roots precede nocorr so an aligned granule always wins.
 ASP_STAC_ROOT = BASIN_DIR / "data" / "ASP_stac"
+# Strips over grounded ice only (2026-10-24): the 2010-2017 fetch searched the shelf outline and the
+# 2024 STAC pull kept shelf strips only, so those years lacked the grounded strips the IS2-era fetch
+# took over the full stack AOI. Aligned per era into their own root (pig/scripts/align_ground_strips.sh);
+# opt-in via PIG_SOURCES=ground.
+ASP_GROUND_ROOT = BASIN_DIR / "data" / "ASP_ground"
 _EXTRA_SOURCES = {s.strip() for s in os.environ.get("PIG_SOURCES", "").lower().split(",") if s.strip()}
 if "stac" in _EXTRA_SOURCES:
     STRIP_SOURCES.append((ASP_STAC_ROOT / "asp_aligned", "stac"))
+if "ground" in _EXTRA_SOURCES:
+    STRIP_SOURCES.append((ASP_GROUND_ROOT / "asp_aligned", "ground"))
 if "nocorr" in _EXTRA_SOURCES:
     STRIP_SOURCES.append((ASP_NOCORR_ALIGNED_DIR, "nocorr"))
+# Strips pc_align skipped (no control near their date) or could not align, ingested no-control
+# (pig.ingest_nocorr --dem-id ... --root data/ASP_nocorrground, 2026-10-24). The variant starts with
+# "nocorr", so the epoch graph gives them the no-control priors. Opt-in via PIG_SOURCES=nocorrground,
+# last in precedence: any aligned version of a strip wins.
+ASP_NOCORR_GROUND_ROOT = BASIN_DIR / "data" / "ASP_nocorrground"
+if "nocorrground" in _EXTRA_SOURCES:
+    STRIP_SOURCES.append((ASP_NOCORR_GROUND_ROOT / "asp_aligned", "nocorrground"))
 # Dense-tie (Option-B two-stage) re-alignment root — step 5 of
 # literature/plan_alignment.md. Every production-aligned strip in STRIP_SOURCES
 # re-aligned to the static-masked REMA reference (REMA_STATIC_REFERENCE_TIF) via

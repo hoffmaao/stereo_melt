@@ -57,8 +57,13 @@ def main() -> int:
         print(f"  {tag}: {st.sizes['time']} epochs, {int(new.sum())} new "
               f"({dict(zip(*np.unique(st.source_variant.values[new].astype(str), return_counts=True)))})", flush=True)
         if new.any():
-            parts.append(st.isel(time=np.flatnonzero(new)))
+            # object strings: concat keeps the first part's fixed width and would cut longer ids (seg14 -> seg1)
+            parts.append(st.isel(time=np.flatnonzero(new)).assign_coords(
+                dem_id=("time", ids[new].astype(object)),
+                source_variant=("time", st.source_variant.values[new].astype(str).astype(object))))
     out = xr.concat(parts, dim="time").sortby("time")
+    out = out.assign_coords(dem_id=("time", out.dem_id.values.astype(str)),
+                            source_variant=("time", out.source_variant.values.astype(str)))
     out.attrs.update(ref.attrs)
     out.attrs["merged_from"] = ", ".join(args.tags)
     dst = config.PROCESSED_DIR / f"pig_stack_{RES}m_{args.out}_{W}.nc"
@@ -67,6 +72,8 @@ def main() -> int:
           f"({dict(zip(*np.unique(out.source_variant.values.astype(str), return_counts=True)))})", flush=True)
     links = {f"pig_min_extent_{RES}m_{args.out}_{W}.nc": f"pig_min_extent_{RES}m_{args.link_tag}_{args.link_window or W}.nc"}
     for f in config.PROCESSED_DIR.glob(f"pig_altstack_{RES}m_{args.link_tag}_*.nc"):
+        if f.name.startswith(f"pig_altstack_{RES}m_{args.out}_"):    # the new tag's own (e.g. built at this tag)
+            continue
         links[f.name.replace(args.link_tag, args.out, 1)] = f.name
     for name, target in links.items():
         link = config.PROCESSED_DIR / name

@@ -61,6 +61,7 @@ import stereo_melt.envsetup  # noqa: F401  (PROJ_DATA fix, before geo imports)
 
 import argparse
 import os
+import re
 import time
 import traceback
 from pathlib import Path
@@ -70,6 +71,7 @@ import numpy as np
 import pandas as pd
 
 from stereo_melt.coregister.asp import ingest_strip_nocorr
+from stereo_melt.coregister.strip_selection import FROMFILE_PREFIX, add_dem_id_argument
 
 from pig import config
 
@@ -200,7 +202,8 @@ def estimate_class_bias(n_per_era: int = 80, seed: int = 0, min_pts: int = 100) 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 fromfile_prefix_chars=FROMFILE_PREFIX)
     ap.add_argument("--estimate-bias", action="store_true")
     ap.add_argument("--n-per-era", type=int, default=80)
     ap.add_argument("--min-shelf-km2", type=float, default=200.0)
@@ -209,6 +212,9 @@ def main() -> int:
     ap.add_argument("--z-offset-is2", type=float, default=None,
                     help="class bias ADDED to IS2-era nocorr strips (m)")
     ap.add_argument("--overwrite", action="store_true")
+    add_dem_id_argument(ap)
+    ap.add_argument("--root", default=None,
+                    help="nocorr root to write (default data/ASP_nocorr); with --dem-id, e.g. data/ASP_nocorrground")
     args = ap.parse_args()
     config.ensure_output_dirs()
 
@@ -216,10 +222,23 @@ def main() -> int:
         estimate_class_bias(n_per_era=args.n_per_era)
         return 0
 
-    sel = select_nocorr_candidates(args.min_shelf_km2)
-    sel_path = config.RESULTS_DIR / "pig_nocorr_selection.csv"
-    sel.drop(columns=["raw_path"]).to_csv(sel_path, index=False)
-    print(f"selection written to {sel_path}")
+    if args.dem_id:                      # an explicit list (e.g. strips pc_align skipped or could not align)
+        raw = _raw_dem_index()
+        ids = sorted(set(args.dem_id))
+        missing = [d for d in ids if d not in raw]
+        if missing:
+            print(f"--dem-id: {len(missing)} ids have no raw DEM on disk: {missing[:5]}")
+        t = pd.to_datetime([re.search(r"_(\d{8})_", d).group(1) for d in ids if d in raw], utc=True)
+        sel = pd.DataFrame({"dem_id": [d for d in ids if d in raw], "acqdate1": t.strftime("%Y-%m-%d"),
+                            "is2era": t >= IS2_START, "raw_path": [str(raw[d]) for d in ids if d in raw]})
+    else:
+        sel = select_nocorr_candidates(args.min_shelf_km2)
+        sel_path = config.RESULTS_DIR / "pig_nocorr_selection.csv"
+        sel.drop(columns=["raw_path"]).to_csv(sel_path, index=False)
+        print(f"selection written to {sel_path}")
+    root = Path(args.root) if args.root else config.ASP_NOCORR_ROOT
+    if not root.is_absolute():
+        root = config.BASIN_DIR / root
     if args.z_offset_pre_is2 is None or args.z_offset_is2 is None:
         print("no --z-offset-pre-is2 / --z-offset-is2 given: selection only, nothing ingested")
         return 0
@@ -229,9 +248,9 @@ def main() -> int:
     for i, r in enumerate(sel.itertuples(), start=1):
         z = args.z_offset_is2 if r.is2era else args.z_offset_pre_is2
         try:
-            before = (config.ASP_NOCORR_ALIGNED_DIR
+            before = (root / "asp_aligned"
                       / f"{Path(r.raw_path).stem}-trans_reference-DEM.tif").exists()
-            ingest_strip_nocorr(r.raw_path, str(config.ASP_NOCORR_ROOT), z, overwrite=args.overwrite)
+            ingest_strip_nocorr(r.raw_path, str(root), z, overwrite=args.overwrite)
             counts["skip" if (before and not args.overwrite) else "ok"] += 1
         except Exception as exc:
             print(f"!! FAILED for {r.dem_id}: {exc}", flush=True)
@@ -241,7 +260,7 @@ def main() -> int:
             print(f"   {i}/{len(sel)}  (ok={counts['ok']} skip={counts['skip']} "
                   f"fail={counts['fail']})  {time.time() - t0:.0f} s", flush=True)
     print(f"\n=== nocorr ingest summary: {counts['ok']} new, {counts['skip']} cached, "
-          f"{counts['fail']} failed (of {len(sel)}) into {config.ASP_NOCORR_ALIGNED_DIR} "
+          f"{counts['fail']} failed (of {len(sel)}) into {root / 'asp_aligned'} "
           f"in {time.time() - t0:.0f} s ===")
     return 1 if counts["fail"] else 0
 
