@@ -31,20 +31,25 @@ def strip_dem_id(path) -> str:
     return name
 
 
-def strip_acquisition_time(dem_id: str, strips_dir) -> pd.Timestamp:
-    r"""UTC acquisition time of a REMA strip, from its PGC metadata file ``<dem_id>_mdf.txt``.
-
-    The file gives the mean acquisition time of each image of the stereo pair (``avgAcqTime1``,
-    ``avgAcqTime2``); the strip's time is their midpoint (seconds apart for an in-track pair, up to
-    days for a cross-track pair). Strip file names carry only the date, so this is the only source
-    of the time of day, which the tide and inverse-barometer corrections need.
-    """
+def strip_image_times(dem_id: str, strips_dir) -> tuple[pd.Timestamp, pd.Timestamp]:
+    r"""UTC mean acquisition time of each image of a REMA strip's stereo pair, from its PGC metadata
+    file ``<dem_id>_mdf.txt`` (``avgAcqTime1``, ``avgAcqTime2``), earlier first."""
     mdf = Path(strips_dir) / f"{dem_id}_mdf.txt"
     found = dict(_ACQ_TIME.findall(mdf.read_text()))        # FileNotFoundError when the file is absent
     if not found:
         raise ValueError(f"{mdf} has no avgAcqTime1/avgAcqTime2 entry")
-    t = [pd.Timestamp(v) for _, v in sorted(found.items())]
-    return t[0] + (t[-1] - t[0]) / 2
+    t = sorted(pd.Timestamp(v) for v in found.values())
+    return t[0], t[-1]
+
+
+def strip_acquisition_time(dem_id: str, strips_dir) -> pd.Timestamp:
+    r"""UTC acquisition time of a REMA strip: the midpoint of its two image times
+    (:func:`strip_image_times`; seconds apart for an in-track pair, up to days for a cross-date pair).
+    Strip file names carry only the date, so this is the only source of the time of day, which the
+    tide and inverse-barometer corrections need.
+    """
+    t1, t2 = strip_image_times(dem_id, strips_dir)
+    return t1 + (t2 - t1) / 2
 
 
 def acquisition_times(dem_ids, strips_dir, *, verbose: bool = True) -> list:

@@ -127,6 +127,37 @@ def compare_with_tilt(sol, graph, params) -> dict:
 CONTROL_FLOOR = {"dz": 0.1, "dx": 2e-7, "dy": 2e-7}       # representativeness of control at the strip
 
 
+def widen_cross_date_priors(ez, ids, is_strip, stack):
+    """Offset priors of cross-date stereo pairs widened by half the tide difference between their two images.
+
+    A strip is dated at the midpoint of its two image times (``stereo_melt.io.strip``); when the images are days
+    apart the shelf sat at two different tides and the DEM carries some blend of them, so after the tide correction
+    at the midpoint a datum error of up to half the difference remains over floating ice. CATS2008 is evaluated
+    at the two times at the centre of the floating domain (the tide is nearly uniform over the shelf), and
+    ``ez`` becomes ``sqrt(ez^2 + (|dtide| / 2)^2)``.
+    """
+    from stereo_melt.corrections.tides import apply_tidal_correction_drift
+    from stereo_melt.io.strip import strip_image_times
+    from pig.run_melt import load_floating_mask
+    fl = np.asarray(load_floating_mask(stack), bool)
+    X, Y = np.meshgrid(stack.x.values.astype(float), stack.y.values.astype(float))
+    x0, y0 = float(X[fl].mean()), float(Y[fl].mean())
+    idx = np.flatnonzero(is_strip)
+    t1, t2 = zip(*[strip_image_times(ids[i], config.STRIPS_DIR) for i in idx])
+    t = np.array(list(t1) + list(t2), dtype="datetime64[s]")
+    h = apply_tidal_correction_drift(np.full(t.size, x0), np.full(t.size, y0), t,
+                                     model=config.TIDE_MODEL, model_directory=config.TIDE_MODEL_DIR)
+    add = 0.5 * np.abs(h[: idx.size] - h[idx.size:])
+    add = np.where(np.isfinite(add), add, 0.0)
+    ez = np.array(ez, float)
+    ez[idx] = np.hypot(ez[idx], add)
+    sep_h = (t[idx.size:] - t[: idx.size]) / np.timedelta64(1, "h")
+    cross = sep_h > 1.0
+    print(f"  cross-date prior: {int(cross.sum())}/{idx.size} strips with images > 1 h apart; offset prior widened "
+          f"by median {np.median(add[cross]):.2f} m (p90 {np.percentile(add[cross], 90):.2f} m)", flush=True)
+    return ez
+
+
 def apply_control_prior(graph) -> None:
     """Centre strip priors on the control-residual planes (plane moved to the node's centroid)."""
     rp = pd.read_csv(config.RESULTS_DIR / "pig_strip_residual_planes_250m_is2ctempo_sheltilt.csv").set_index("dem_id")
@@ -335,6 +366,9 @@ def main() -> int:
                          "gate) instead of inheriting the static-domain tilt's offset-only flags")
     ap.add_argument("--mask-rejected", action="store_true",
                     help="with --write-stack: blank the strip cells the IRLS rejected (tag suffix _maskrej)")
+    ap.add_argument("--cross-date-prior", action="store_true",
+                    help="widen the offset prior of cross-date stereo pairs by half the CATS2008 tide difference "
+                         "between their two images (the part no single acquisition time removes); label suffix _xdate")
     ap.add_argument("--nocorr-ez", type=float, default=5.0, help="offset prior of no-control strips (m)")
     ap.add_argument("--nocorr-exy", type=float, default=1e-4, help="slope prior of no-control strips (m/m)")
     ap.add_argument("--res", type=int, default=250, help="grid resolution (m) in the stack/graph file names")
@@ -351,7 +385,8 @@ def main() -> int:
     label = (args.mode + ("_" + "_".join(sources) if args.mode == "alt" else "") + ("_radar" if args.radar else "")
              + ("" if args.basis == "linear" else f"_hat{args.knot_years:g}y_c{args.curv_sigma:g}"
                 + ("" if args.value_sigma == 10.0 else f"_v{args.value_sigma:g}"))
-             + ("_ctlprior" if args.control_prior else "") + ("_replane" if args.replane else ""))
+             + ("_ctlprior" if args.control_prior else "") + ("_replane" if args.replane else "")
+             + ("_xdate" if args.cross_date_prior else ""))
     tag = args.corrected_tag or args.tag
     out = config.PROCESSED_DIR / f"pig_epoch_graph_{RES}m_{tag}_{label}"
     if args.from_raw:
@@ -395,6 +430,8 @@ def main() -> int:
         ez[nocorr], ex[nocorr], ey[nocorr] = args.nocorr_ez, args.nocorr_exy, args.nocorr_exy
         print(f"  {int(nocorr.sum())} no-control strips: offset prior {args.nocorr_ez:g} m, slopes "
               f"{args.nocorr_exy:g}", flush=True)
+    if args.cross_date_prior:
+        ez = widen_cross_date_priors(ez, ids, labels == "strip", stack)
     flat = np.array([flat_strip.get(i, False) for i in ids])
     if args.replane:                                          # planes from the full-domain footprint
         flat, min_width = None, 10000.0
