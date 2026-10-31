@@ -2,7 +2,7 @@
 
 Every solution of the strips' datums (the canon tilt fit, epoch-graph adjustments)
 is applied to the same pre-tilt stack, with the strips' tide + IBE re-timed to
-their acquisition times (``pig.scripts.retime_strip_tides``) so the 00:00 tide
+their acquisition times (historical ``*_tidetime`` stacks) so the 00:00 tide
 error does not mask datum differences. For each strip and each ICESat-2 pass
 within ``--max-days`` on the slow deep shelf (< 500 m/yr, fully floating), the
 median of strip minus ICESat-2 over shared cells; the robust scatter (NMAD) of
@@ -58,7 +58,7 @@ def main() -> int:
     if retimed.exists():
         delta = load_basin_stack_file(retimed).values - load_basin_stack_file(canon).values
         pre = pre.copy(data=pre.values + delta)
-        print("  strip tides re-timed to acquisition (pig.scripts.retime_strip_tides)", flush=True)
+        print("  strip tides re-timed to acquisition (historical _tidetime stack)", flush=True)
     sols = {"canon tilt (LSMR)": planes_from_params(params)}
     for lab in args.graph:
         d = config.PROCESSED_DIR / f"pig_epoch_graph_250m_{args.tag}_{lab}"

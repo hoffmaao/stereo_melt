@@ -7,7 +7,7 @@ e_k = tide(true_k) - tide(stamp_k) (stage 5a subtracted the wrong tide), so d_kj
 e_k + noise: Theil-Sen slope ~1 on the canon stack. Re-timing subtracts e_k; if e_k
 were unrelated to the error, that would RAISE the scatter -- the shuffled-e_k null
 says by how much. e_k is read off the canon and re-timed stacks
-(``pig.scripts.retime_strip_tides``)::
+(historical ``*_tidetime`` stacks; since 2026-10-31 the stack build dates strips at acquisition)::
 
     PY=/home/hoffmaao/miniconda3/envs/stereo_melt/bin/python
     cd examples && PIG_VELOCITY=fused $PY -u -m pig.scripts.check_strip_tide_timing 20

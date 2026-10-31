@@ -6,13 +6,69 @@
 # under the terms of the MIT License. See the LICENSE file in the project
 # root for full terms.
 
-r"""DEM-strip helpers: loading, spatial subsetting, outlier/smooth filtering."""
+r"""DEM-strip helpers: acquisition times, loading, spatial subsetting, outlier/smooth filtering."""
+
+import re
+from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import rioxarray as rioxr
 from scipy.interpolate import griddata
 from scipy.ndimage import gaussian_filter
 from shapely.geometry import Polygon
+
+_ACQ_TIME = re.compile(r"avgAcqTime([12])\s*=\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+_DEM_SUFFIXES = ("-trans_reference-DEM.tif", ".tif")
+
+
+def strip_dem_id(path) -> str:
+    r"""The SETSM strip id of a strip or of its ASP-aligned DEM (file name without the suffix)."""
+    name = Path(path).name
+    for suffix in _DEM_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def strip_acquisition_time(dem_id: str, strips_dir) -> pd.Timestamp:
+    r"""UTC acquisition time of a REMA strip, from its PGC metadata file ``<dem_id>_mdf.txt``.
+
+    The file gives the mean acquisition time of each image of the stereo pair (``avgAcqTime1``,
+    ``avgAcqTime2``); the strip's time is their midpoint (seconds apart for an in-track pair, up to
+    days for a cross-track pair). Strip file names carry only the date, so this is the only source
+    of the time of day, which the tide and inverse-barometer corrections need.
+    """
+    mdf = Path(strips_dir) / f"{dem_id}_mdf.txt"
+    found = dict(_ACQ_TIME.findall(mdf.read_text()))        # FileNotFoundError when the file is absent
+    if not found:
+        raise ValueError(f"{mdf} has no avgAcqTime1/avgAcqTime2 entry")
+    t = [pd.Timestamp(v) for _, v in sorted(found.items())]
+    return t[0] + (t[-1] - t[0]) / 2
+
+
+def acquisition_times(dem_ids, strips_dir, *, verbose: bool = True) -> list:
+    r"""Acquisition times (:func:`strip_acquisition_time`) of many strips.
+
+    Raises ``FileNotFoundError`` naming every strip without a metadata file: a strip dated by its
+    file name alone would be stamped 00:00 UTC and tide-corrected at the wrong time, so the build
+    stops instead (fetch the missing ``_mdf.txt`` from PGC and rerun).
+    """
+    dem_ids = [str(d) for d in dem_ids]
+    times, missing = [], []
+    for d in dem_ids:
+        try:
+            times.append(strip_acquisition_time(d, strips_dir))
+        except FileNotFoundError:
+            missing.append(d)
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} strip(s) without a metadata file in {strips_dir}: "
+                                + ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else ""))
+    if verbose and times:
+        hours = np.array([(t - t.normalize()).total_seconds() / 3600 for t in times])
+        print(f"  acquisition times of {len(times)} strips from their metadata files: "
+              f"UTC hour median {np.median(hours):.1f} (range {hours.min():.1f}-{hours.max():.1f})", flush=True)
+    return times
 
 
 def load_strip(file_path, center_time):

@@ -337,9 +337,6 @@ def main() -> int:
                     help="with --write-stack: blank the strip cells the IRLS rejected (tag suffix _maskrej)")
     ap.add_argument("--nocorr-ez", type=float, default=5.0, help="offset prior of no-control strips (m)")
     ap.add_argument("--nocorr-exy", type=float, default=1e-4, help="slope prior of no-control strips (m/m)")
-    ap.add_argument("--retime-tides", action="store_true",
-                    help="with --from-raw: re-evaluate the strips' tide + IBE at their acquisition times "
-                         "(scripts.retime_strip_tides) instead of the 00:00 stamps stage 5a uses; tag suffix _tidetime")
     ap.add_argument("--res", type=int, default=250, help="grid resolution (m) in the stack/graph file names")
     args = ap.parse_args()
     global RES
@@ -355,19 +352,12 @@ def main() -> int:
              + ("" if args.basis == "linear" else f"_hat{args.knot_years:g}y_c{args.curv_sigma:g}"
                 + ("" if args.value_sigma == 10.0 else f"_v{args.value_sigma:g}"))
              + ("_ctlprior" if args.control_prior else "") + ("_replane" if args.replane else ""))
-    if args.retime_tides and not args.from_raw:
-        raise SystemExit("--retime-tides applies to --from-raw (otherwise pass the re-timed stack as --corrected-tag)")
-    tag = (args.corrected_tag or args.tag) + ("_tidetime" if args.retime_tides else "")
+    tag = args.corrected_tag or args.tag
     out = config.PROCESSED_DIR / f"pig_epoch_graph_{RES}m_{tag}_{label}"
     if args.from_raw:
         from pig.tilt_fit import prepare_tilt_inputs
         inp = prepare_tilt_inputs(f"pig_stack_{RES}m_{args.tag}")
         pre, control, params = inp["stack"], np.asarray(inp["control"], bool), None
-        if args.retime_tides:
-            from pig.scripts.retime_strip_tides import retime
-            pre, rt = retime(pre)
-            print(f"  re-timed tides: per-strip shelf shift rms {np.sqrt(np.mean(rt.shift_rms_m ** 2)):.2f} m",
-                  flush=True)
         ids0 = pre.dem_id.values.astype(str)
         ez_strip = dict(zip(ids0, np.asarray(inp["Ez"], float)))
         oo = inp["offset_only"] if inp["offset_only"] is not None else np.zeros(len(ids0), bool)

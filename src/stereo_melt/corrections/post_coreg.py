@@ -36,6 +36,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import rasterio
 import rasterio.warp
 import xarray as xr
@@ -49,7 +50,7 @@ from .ibe import (
     _load_pressure_interpolator,
     _to_seconds_since_epoch,
 )
-from .tides import apply_tidal_correction
+from .tides import apply_tidal_correction, apply_tidal_correction_drift
 
 __all__ = ["apply_tide_ibe_to_stack"]
 
@@ -126,33 +127,32 @@ def apply_tide_ibe_to_stack(
     corrected = stack.copy(deep=True)
     data = corrected.values
 
-    # Memoize the tide field on the epoch timestamp. Strip filenames carry no
-    # time of day, so build_stack dates every strip at 00:00 of its acquisition
-    # day and same-day siblings share a timestamp exactly -- and a pyTMD
-    # evaluation costs ~9.5 s regardless of point count, dominated by loading
-    # the CATS2008 constituents. Bit-identical results; on a stack with many
-    # same-day strips (PIG has ~1.8 strips/date, beardmore_shelf more) this is
-    # the difference between minutes and half an hour.
-    tide_cache: dict[np.datetime64, np.ndarray] = {}
-    for k, t in enumerate(times):
-        center_time = np.datetime64(t)
-        cached = center_time in tide_cache
-        if not cached:
-            tide_cache[center_time] = _tide_on_stack_grid(
-                x_axis, y_axis, center_time,
-                tide_model=tide_model, tide_model_dir=tide_model_dir,
-                grid_step_m=tide_grid_step_m,
-            )
-        tide_field = tide_cache[center_time]
-        ibe_scalar = _scalar_ibe_at(ibe_interp, center_time)
-
-        correction = (tide_field + ibe_scalar) * mask
-        data[k] = data[k] - correction
-        print(
-            f"   epoch {k+1}/{len(times)}  {str(center_time)[:19]}  "
-            f"tide(median)={np.nanmedian(tide_field):+.3f} m  "
-            f"IBE={ibe_scalar:+.4f} m" + ("  [same-date reuse]" if cached else "")
+    # Every strip carries its own acquisition time (build_stack dates strips from their metadata
+    # files), so the tide is evaluated once per epoch. pyTMD's cost is dominated by loading the
+    # model's constituents (~9.5 s per call), so the epochs are evaluated together in chunks.
+    pd_times = pd.to_datetime(times)
+    if len(pd_times) > 1 and bool((pd_times == pd_times.normalize()).all()):
+        raise ValueError(
+            "every epoch of the stack is stamped 00:00 UTC: it was dated from strip file names, so its "
+            "tide and inverse barometer would be evaluated at the wrong time. Rebuild the stack "
+            "(build_stack dates strips from their metadata files, stereo_melt.io.strip.acquisition_times)."
         )
+    k = 0
+    for ks, tide_fields in _tide_fields_on_stack_grid(
+        x_axis, y_axis, times,
+        tide_model=tide_model, tide_model_dir=tide_model_dir,
+        grid_step_m=tide_grid_step_m,
+    ):
+        for j, k in enumerate(ks):
+            center_time = np.datetime64(times[k])
+            tide_field = tide_fields[j]
+            ibe_scalar = _scalar_ibe_at(ibe_interp, center_time)
+            data[k] = data[k] - (tide_field + ibe_scalar) * mask
+            print(
+                f"   epoch {k+1}/{len(times)}  {str(center_time)[:19]}  "
+                f"tide(median)={np.nanmedian(tide_field):+.3f} m  "
+                f"IBE={ibe_scalar:+.4f} m", flush=True,
+            )
 
     corrected.values = data
     existing = corrected.attrs.get("corrections", "")
@@ -168,92 +168,82 @@ def apply_tide_ibe_to_stack(
 # ---------------------------------------------------------------------------
 
 
-def _tide_on_stack_grid(
+def _tide_fields_on_stack_grid(
     x_axis: np.ndarray,
     y_axis: np.ndarray,
-    center_time: np.datetime64,
+    times,
     *,
     tide_model: str,
     tide_model_dir,
     grid_step_m: float,
     buffer_m: float = 5000.0,
-) -> np.ndarray:
-    """Evaluate CATS2008 on a coarse grid, fill NaNs, bilinear-resample to (y, x).
+    chunk: int = 64,
+):
+    """Yield ``(epoch indices, tide fields (n, ny, nx))``: CATS2008 on a coarse grid, filled, resampled.
 
-    CATS2008 is defined on a ~4 km grid; sampling the analysis 25 m
-    grid directly would do ~25 600 redundant pyTMD evaluations per
-    25 m pixel cluster. ``grid_step_m=2000`` keeps the coarse grid
-    well above Nyquist for CATS while reducing the pyTMD call count
-    by ~6400x.
-
-    pyTMD returns ``NaN`` over land / grounded ice, but valid values
-    under the floating shelf where CATS2008 has cavity coverage.
-    Bilinear-resampling a field with NaN holes near the GL would
-    smear zeros into the shelf and break the correction near the
-    grounding zone. We fill the NaNs by thin-plate-spline RBF
-    extrapolation over the valid samples
-    (``scipy.interpolate.RBFInterpolator``, ``kernel='thin_plate_spline'``)
-    so the filled field is C^2-smooth across the valid/extrapolated
-    boundary -- no Voronoi-cell edges to leak into the feathered
-    transition zone.
-
-    A small ``buffer_m`` extension of the coarse grid beyond the
-    stack extent gives the RBF extra anchor points near the stack
-    boundary.
+    CATS2008 is defined on a ~4 km grid, so it is evaluated on a ``grid_step_m`` coarse grid
+    (oversampling it by 2x at 2 km) spanning the stack plus ``buffer_m``, rather than at every stack
+    pixel. pyTMD returns ``NaN`` over land and grounded ice; bilinear resampling a field with holes
+    near the grounding line would smear them into the shelf, so the holes are filled by a
+    thin-plate-spline RBF over the valid samples (``smoothing=0`` reproduces them exactly; the kernel
+    is C^2, so there is no edge where the fill begins). The valid samples are the model's ocean mask
+    and do not depend on time, and the fill and the bilinear resampling are linear in the values, so
+    one RBF system serves every epoch of a chunk, and the model is evaluated for all of a chunk's
+    epochs in one pyTMD call.
     """
-    # Build coarse axes that span the stack extent plus a buffer.
     x_min = float(x_axis.min()) - buffer_m
     x_max = float(x_axis.max()) + buffer_m
     y_min = float(y_axis.min()) - buffer_m
     y_max = float(y_axis.max()) + buffer_m
-    n_cx = max(2, int(np.ceil((x_max - x_min) / grid_step_m)) + 1)
-    n_cy = max(2, int(np.ceil((y_max - y_min) / grid_step_m)) + 1)
-    coarse_x = np.linspace(x_min, x_max, n_cx)
-    coarse_y = np.linspace(y_min, y_max, n_cy)
+    coarse_x = np.linspace(x_min, x_max, max(2, int(np.ceil((x_max - x_min) / grid_step_m)) + 1))
+    coarse_y = np.linspace(y_min, y_max, max(2, int(np.ceil((y_max - y_min) / grid_step_m)) + 1))
     cx, cy = np.meshgrid(coarse_x, coarse_y)
-    tide_coarse_raw = apply_tidal_correction(
-        cx.ravel(), cy.ravel(), center_time,
-        model=tide_model, model_directory=tide_model_dir,
-    ).reshape(cy.shape)
-
-    # Fill NaNs by thin-plate-spline RBF over the valid CATS samples.
-    # smoothing=0 reproduces valid samples exactly; the kernel is
-    # C^2-continuous so the filled field has no edges where it
-    # transitions from "interpolated" (inside the convex hull of the
-    # valid samples) to "extrapolated" (outside).
-    valid = np.isfinite(tide_coarse_raw)
-    if not valid.any():
-        print(
-            f"⚠️  CATS2008 returned no valid points across the coarse grid for "
-            f"{str(center_time)[:19]}; tide correction set to 0 for this epoch."
-        )
-        return np.zeros((len(y_axis), len(x_axis)))
     pts_all = np.column_stack([cx.ravel(), cy.ravel()])
-    valid_flat = valid.ravel()
-    rbf = RBFInterpolator(
-        pts_all[valid_flat],
-        tide_coarse_raw.ravel()[valid_flat],
-        kernel="thin_plate_spline",
-        smoothing=0.0,
-    )
-    tide_coarse = rbf(pts_all).reshape(tide_coarse_raw.shape)
+    times = np.asarray(times, dtype="datetime64[ns]")
+    K = times.size
 
-    # RegularGridInterpolator wants strictly ascending axes; the stack
-    # convention is y descending, so flip both the y axis and its
-    # corresponding rows of the field before constructing the
-    # interpolator.
-    cy_axis = coarse_y
-    field = tide_coarse
-    if cy_axis[0] > cy_axis[-1]:
-        cy_axis = cy_axis[::-1]
-        field = field[::-1, :]
-    interp = RegularGridInterpolator(
-        (cy_axis, coarse_x), field,
-        bounds_error=False, fill_value=None, method="linear",
-    )
+    probe = apply_tidal_correction(pts_all[:, 0], pts_all[:, 1], times[0],
+                                   model=tide_model, model_directory=tide_model_dir)
+    valid = np.isfinite(probe)
+    if not valid.any():
+        print("⚠️  CATS2008 has no valid point on the coarse grid; tide correction set to 0.")
+        for k0 in range(0, K, chunk):
+            ks = list(range(k0, min(K, k0 + chunk)))
+            yield ks, np.zeros((len(ks), len(y_axis), len(x_axis)))
+        return
+    vx, vy = pts_all[valid, 0], pts_all[valid, 1]
+
+    cy_axis, flip = coarse_y, coarse_y[0] > coarse_y[-1]
+    if flip:
+        cy_axis = coarse_y[::-1]
     xs2d, ys2d = np.meshgrid(x_axis, y_axis)
     pts = np.column_stack([ys2d.ravel(), xs2d.ravel()])
-    return interp(pts).reshape(xs2d.shape)
+
+    for k0 in range(0, K, chunk):
+        ks = list(range(k0, min(K, k0 + chunk)))
+        n = len(ks)
+        h = apply_tidal_correction_drift(
+            np.tile(vx, n), np.tile(vy, n), np.repeat(times[ks], vx.size),
+            model=tide_model, model_directory=tide_model_dir,
+        ).reshape(n, vx.size)
+        if not np.isfinite(h).all():
+            raise RuntimeError(f"{int((~np.isfinite(h)).sum())} non-finite tide samples on the model's valid set")
+        filled = RBFInterpolator(np.column_stack([vx, vy]), h.T, kernel="thin_plate_spline",
+                                 smoothing=0.0)(pts_all).reshape(cy.shape + (n,))
+        if flip:
+            filled = filled[::-1]
+        interp = RegularGridInterpolator((cy_axis, coarse_x), filled, bounds_error=False,
+                                         fill_value=None, method="linear")
+        yield ks, np.moveaxis(interp(pts).reshape(xs2d.shape + (n,)), -1, 0)
+
+
+def _tide_on_stack_grid(x_axis, y_axis, center_time, *, tide_model: str, tide_model_dir, grid_step_m: float,
+                        buffer_m: float = 5000.0) -> np.ndarray:
+    """The tide field at one time on the stack grid (:func:`_tide_fields_on_stack_grid` for one epoch)."""
+    _, fields = next(_tide_fields_on_stack_grid(x_axis, y_axis, [center_time], tide_model=tide_model,
+                                                tide_model_dir=tide_model_dir, grid_step_m=grid_step_m,
+                                                buffer_m=buffer_m))
+    return fields[0]
 
 
 def _scalar_ibe_at(interp, center_time: np.datetime64) -> float:
