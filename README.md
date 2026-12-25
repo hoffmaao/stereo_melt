@@ -28,6 +28,8 @@ stereo_melt/                ← workspace root (pip-installable from here)
 │                             (pig/, beardmore_shelf/, venable/, beardmore/,
 │                              nansen/, dotson_crosson/, mcmurdo/, elmer_synth/, …
 │                              — `ls examples`; scripts/new_basin.py scaffolds)
+├── examples/shelves/       ← one driver for many shelves, a registry entry each: the
+│                             Amundsen and Bellingshausen Seas and the Ross (its README.md)
 ├── data/                   ← shared pan-Antarctic raster cache (gitignored)
 ├── scripts/                ← workspace utilities (new_basin.py, compute_aoi.py)
 │   └── library/            ← library-level sanity scripts
