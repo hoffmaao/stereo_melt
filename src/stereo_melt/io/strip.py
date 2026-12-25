@@ -13,10 +13,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import rasterio
 import rioxarray as rioxr
 from scipy.interpolate import griddata
 from scipy.ndimage import gaussian_filter
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
 
 _ACQ_TIME = re.compile(r"avgAcqTime([12])\s*=\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _DEM_SUFFIXES = ("-trans_reference-DEM.tif", ".tif")
@@ -74,6 +75,14 @@ def acquisition_times(dem_ids, strips_dir, *, verbose: bool = True) -> list:
         print(f"  acquisition times of {len(times)} strips from their metadata files: "
               f"UTC hour median {np.median(hours):.1f} (range {hours.min():.1f}-{hours.max():.1f})", flush=True)
     return times
+
+
+def strip_footprint(file_path) -> Polygon:
+    r"""Bounding polygon of a DEM strip, from its header: the extent of the pixel centres, as
+    :func:`load_strip` returns it, without reading the raster (a 2 m strip holds up to 3 Gpx)."""
+    with rasterio.open(file_path) as src:
+        b, (rx, ry) = src.bounds, src.res
+    return box(b.left + rx / 2, b.bottom + ry / 2, b.right - rx / 2, b.top - ry / 2)
 
 
 def load_strip(file_path, center_time):

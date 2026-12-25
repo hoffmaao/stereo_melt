@@ -471,8 +471,6 @@ def plot_aoi_strip_coverage(
         Number of strips plotted (after intersection + date filter).
     """
     import matplotlib.pyplot as plt
-    import numpy as np
-    from shapely.geometry import shape as _shape
 
     idx = gpd.read_parquet(strip_index_fpath)
 
@@ -636,46 +634,93 @@ def list_rema_strips(polygon, strip_index_fpath, date_range=None):
 
 
 def download_rema_strips(gdf, output_dir):
-    r"""Download REMA strips in ``gdf`` via :func:`pdemtools.load.from_search`.
+    r"""Download REMA strips in ``gdf`` (rows of :func:`pdemtools.search`) with their bitmask applied.
 
-    Existing output files are skipped. Each strip is written as a
-    ZSTD-compressed GeoTIFF.
+    Each strip is fetched from the public S3 layout (:data:`REMA_S3_PUBLIC_BASE`) and
+    written by :func:`write_masked_strip`; the bitmask lands as its companion file.
+    Existing output files are skipped.
 
     Parameters
     ----------
     gdf : geopandas.GeoDataFrame
-        Search results from :func:`pdemtools.search`.
+        Search results from :func:`pdemtools.search` (``dem_id``, ``geocell``).
     output_dir : str
         Destination directory; created if missing.
     """
     if gdf is None or gdf.empty:
         print("No REMA strips to download.")
         return
-
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-
+    os.makedirs(output_dir, exist_ok=True)
     print(f"Starting download of {len(gdf)} REMA strips...")
-
     for idx, row in gdf.iterrows():
         dem_id = row.get("dem_id", f"unknown_id_{idx}")
-        filename = f"{dem_id}.tif"
-        local_path = os.path.join(output_dir, filename)
-
+        local_path = os.path.join(output_dir, f"{dem_id}.tif")
         if os.path.exists(local_path):
             print(f"[{idx + 1}/{len(gdf)}] File already exists: {local_path}")
             continue
-
         try:
-            print(f"[{idx + 1}/{len(gdf)}] Downloading DEM ID: {dem_id}")
-            dem = pdt.load.from_search(row, bitmask=True)
-            dem.compute()
-            dem.rio.to_raster(local_path, compress="ZSTD", predictor=3, zlevel=1)
+            print(f"[{idx + 1}/{len(gdf)}] Downloading DEM ID: {dem_id}", flush=True)
+            geocell = row["geocell"]
+            fetch_masked_strip(_quality_url(dem_id, geocell, "dem"), _quality_url(dem_id, geocell, "bitmask"),
+                               local_path, _quality_local(output_dir, dem_id, "bitmask"))
             print(f"Saved to: {local_path}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - one bad strip must not stop the fetch
             print(f"[{idx + 1}/{len(gdf)}] Failed to download DEM ID {dem_id}: {e}")
-
     print("Download process complete.")
+
+
+def _fetch(url: str, dest: str) -> None:
+    """Download ``url`` to ``dest`` through ``dest.part``, so an interrupted transfer never looks complete."""
+    import urllib.request
+    urllib.request.urlretrieve(url, dest + ".part")
+    os.replace(dest + ".part", dest)
+
+
+def write_masked_strip(dem_path, bitmask_path, dest, *, rows: int = 512) -> None:
+    r"""Write a strip DEM with its PGC bitmask applied, ``rows`` rows at a time.
+
+    NaN where the DEM is -9999 (or NaN) or the bitmask is non-zero -- the filter of
+    :func:`pdemtools.load.from_fpath` -- as float32 on the source grid and CRS,
+    nodata -9999, ZSTD (predictor 3), 512-pixel tiles, BigTIFF when the raw size
+    could pass 4 GB. Memory is one block (``rows`` x width x 5 bytes) whatever the
+    strip size: the whole-array path through xarray reached 218 GB on the
+    1.6 G-pixel WorldView strips over Thwaites and was OOM-killed (2026-10-29).
+    """
+    import numpy as np
+    import rasterio
+    from rasterio.windows import Window
+    with rasterio.open(dem_path) as src, rasterio.open(bitmask_path) as bm:
+        if (bm.width, bm.height, bm.transform) != (src.width, src.height, src.transform):
+            raise ValueError(f"bitmask grid differs from the DEM's: {bitmask_path}")
+        prof = dict(driver="GTiff", dtype="float32", count=1, width=src.width, height=src.height, crs=src.crs,
+                    transform=src.transform, nodata=-9999.0, compress="ZSTD", predictor=3, tiled=True,
+                    blockxsize=512, blockysize=512, BIGTIFF="IF_SAFER")
+        with rasterio.open(dest, "w", **prof) as dst:
+            for r0 in range(0, src.height, rows):
+                win = Window(0, r0, src.width, min(rows, src.height - r0))
+                z = src.read(1, window=win).astype("float32", copy=False)
+                z[~(z > -9999.0) | (bm.read(1, window=win) != 0)] = np.nan
+                dst.write(z, 1, window=win)
+
+
+def fetch_masked_strip(dem_url: str, bitmask_url: str, dest: str, bitmask_dest: str) -> None:
+    r"""Fetch a strip's DEM and bitmask and write the masked DEM to ``dest``.
+
+    The bitmask is kept at ``bitmask_dest`` (the companion file every reader
+    expects); the raw DEM goes to ``dest.raw`` and is removed once
+    :func:`write_masked_strip` has written ``dest`` (through ``dest.part``).
+    """
+    if not os.path.exists(bitmask_dest):
+        _fetch(bitmask_url, bitmask_dest)
+    raw = dest + ".raw"
+    try:
+        _fetch(dem_url, raw)
+        write_masked_strip(raw, bitmask_dest, dest + ".part")
+        os.replace(dest + ".part", dest)
+    finally:
+        for f in (raw, raw + ".part", dest + ".part"):
+            if os.path.exists(f):
+                os.remove(f)
 
 
 # ---------------------------------------------------------------------------
@@ -893,6 +938,7 @@ def list_rema_strips_stac(polygon, start: str, end: str, *, min_overlap_km2: flo
     """
     import requests
     from pyproj import Transformer
+    from shapely import make_valid
     from shapely.geometry import shape
     from shapely.ops import transform
     to4326 = Transformer.from_crs("EPSG:3031", "EPSG:4326", always_xy=True).transform
@@ -912,12 +958,17 @@ def list_rema_strips_stac(polygon, start: str, end: str, *, min_overlap_km2: flo
         url, body = nxt[0]["href"], nxt[0].get("body", body)
     rows = []
     for f in feats:
-        geom = transform(to3031, shape(f["geometry"]))
+        geom = make_valid(transform(to3031, shape(f["geometry"])))         # footprints cut at the 180th meridian come in two touching parts
         ov = geom.intersection(polygon).area / 1e6
         if ov < min_overlap_km2:
             continue
         p, a = f["properties"], f["assets"]
-        rows.append({"dem_id": f["id"], "acqdate": pd.Timestamp(p["datetime"]).tz_localize(None),
+        if p.get("datetime"):
+            acq = pd.Timestamp(p["datetime"])
+        else:                                   # cross-date pairs carry a range only: its midpoint
+            t0, t1 = pd.Timestamp(p["start_datetime"]), pd.Timestamp(p["end_datetime"])
+            acq = t0 + (t1 - t0) / 2
+        rows.append({"dem_id": f["id"], "acqdate": acq.tz_localize(None),
                      "geocell": p.get("pgc:geocell"), "is_lsf": p.get("pgc:is_lsf"), "overlap_km2": ov,
                      "dem": a["dem"]["href"], "bitmask": a.get("mask", {}).get("href"),
                      "matchtag": a.get("matchtag", {}).get("href"), "mdf": a.get("metadata", {}).get("href"),
@@ -927,17 +978,54 @@ def list_rema_strips_stac(polygon, start: str, end: str, *, min_overlap_km2: flo
     return gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:3031").sort_values("acqdate").reset_index(drop=True)
 
 
+def fetch_strip_overview(row, output_dir, res: int) -> str:
+    r"""One STAC-listed strip at ``res`` metres (4, 8, 16, 32 ...) from the overviews inside PGC's cloud-optimised files.
+
+    Writes what :func:`download_stac_strips` writes for the 2 m strip and under the same names -- the DEM with its bitmask
+    applied, ``_matchtag.tif``, ``_bitmask.tif``, ``_mdf.txt`` -- so every reader takes the folder as a strip folder. The
+    16 m version is 1/64 of the pixels; its means over 250 m cells differ from the 2 m strip's by 0.01-0.1 m (typical).
+    Raises on any failed read; nothing half-written keeps its name. Returns the DEM's path.
+    """
+    import numpy as np
+    import rasterio
+    from rasterio.env import Env
+    level = {4: 2, 8: 4, 16: 8, 32: 16, 64: 32}[res]
+    out = os.path.join(output_dir, f"{row.dem_id}.tif")
+
+    def read(url):
+        with rasterio.open("/vsicurl/" + url) as s:
+            k = s.overviews(1).index(level)
+        with rasterio.open("/vsicurl/" + url, overview_level=k) as s:
+            return s.read(1), s.transform
+
+    def write(path, a, transform, nodata):
+        prof = dict(driver="GTiff", dtype=a.dtype.name, count=1, width=a.shape[1], height=a.shape[0], crs="EPSG:3031", transform=transform,
+                    nodata=nodata, compress="ZSTD", predictor=3 if a.dtype.kind == "f" else 1, tiled=True, blockxsize=512, blockysize=512)
+        with rasterio.open(path + ".part", "w", **prof) as d:
+            d.write(a, 1)
+        os.replace(path + ".part", path)
+
+    with Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif", CPL_VSIL_CURL_USE_HEAD="NO",
+             GDAL_HTTP_MAX_RETRY="5", GDAL_HTTP_RETRY_DELAY="3", GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES", VSI_CACHE="FALSE"):
+        (z, tr), (bits, _), (match, _) = read(row.dem), read(row.bitmask), read(row.matchtag)
+    if bits.shape != z.shape or match.shape != z.shape:
+        raise ValueError(f"{row.dem_id}: bitmask or matchtag grid differs from the DEM's")
+    write(_quality_local(output_dir, row.dem_id, "bitmask"), bits, tr, None)
+    write(_quality_local(output_dir, row.dem_id, "matchtag"), match, tr, None)
+    _fetch(row.mdf, _quality_local(output_dir, row.dem_id, "mdf"))
+    write(out, np.where((z > -9999.0) & (bits == 0), z, np.nan).astype("float32"), tr, -9999.0)
+    return out
+
+
 def download_stac_strips(gdf, output_dir, *, skip_pair_segs=(), companions=("matchtag", "bitmask", "mdf", "readme")):
     r"""Download STAC-listed strips the same way :func:`download_rema_strips` does.
 
-    The DEM goes through :func:`pdemtools.load.from_fpath` with its bitmask
-    applied and is written as ``<dem_id>.tif`` (ZSTD), exactly as the
-    index-based download writes it; companions land under the names
-    :func:`download_rema_quality_files` uses. Strips whose (pair name,
+    The DEM is written with its bitmask applied as ``<dem_id>.tif`` by
+    :func:`fetch_masked_strip` (block-wise, so any strip size fits in memory);
+    companions land under the names :func:`download_rema_quality_files` uses. Strips whose (pair name,
     segment) is in ``skip_pair_segs`` -- held already, under either id form --
     and files already on disk are skipped. Returns the ids downloaded.
     """
-    import urllib.request
     if gdf is None or gdf.empty:
         return []
     os.makedirs(output_dir, exist_ok=True)
@@ -950,10 +1038,7 @@ def download_stac_strips(gdf, output_dir, *, skip_pair_segs=(), companions=("mat
         if not os.path.exists(local):
             try:
                 print(f"[{i + 1}/{len(gdf)}] {row.dem_id} ({row.acqdate:%Y-%m-%d}, {row.overlap_km2:.0f} km2)", flush=True)
-                dem = pdt.load.from_fpath(row.dem, None, row.bitmask)
-                dem.compute()
-                dem.rio.to_raster(local + ".part", compress="ZSTD", predictor=3, zlevel=1, driver="GTiff")
-                os.replace(local + ".part", local)
+                fetch_masked_strip(row.dem, row.bitmask, local, _quality_local(output_dir, row.dem_id, "bitmask"))
                 done.append(row.dem_id)
             except Exception as exc:  # noqa: BLE001 - one bad strip must not stop the fetch
                 print(f"  FAILED {row.dem_id}: {exc}", flush=True)
@@ -963,7 +1048,7 @@ def download_stac_strips(gdf, output_dir, *, skip_pair_segs=(), companions=("mat
             dest = _quality_local(output_dir, row.dem_id, kind)
             if href and not os.path.exists(dest):
                 try:
-                    urllib.request.urlretrieve(href, dest)
+                    _fetch(href, dest)
                 except Exception as exc:  # noqa: BLE001
                     print(f"  {kind} FAILED for {row.dem_id}: {exc}", flush=True)
     return done
