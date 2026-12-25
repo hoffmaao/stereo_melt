@@ -9,7 +9,7 @@ the OAuth flow can break server-side (2026-10-03: the IdP answers
 
 Paths are relative to the server root, e.g.
 ``TEMPO_SWATH_POINT/2019/01/ANTICESHF`` (CryoTEMPO-EOLIS swath points) or
-``TEMPO_POCA_LI/2019/01/ANTARC`` (CryoTEMPO land-ice POCA).
+``TEMPO_POCA_Baseline-D/TEMPO_POCA_LI/2019/01/ANTARC`` (CryoTEMPO land-ice POCA).
 """
 from __future__ import annotations
 

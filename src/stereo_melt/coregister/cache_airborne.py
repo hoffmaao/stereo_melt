@@ -36,6 +36,7 @@ import sys
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -413,6 +414,13 @@ def prefetch_airborne_granules(
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=256)
+def _parsed(source: str, granule: Path) -> PCData:
+    r"""Points of one granule, kept between strips: neighbouring strips share their time window, and an LVIS season
+    is ~90 text files of ~90 MB (~15 MB each in memory). Callers copy out of it, never write into it."""
+    return PRODUCT_INFO[source]["parse"](granule)
+
+
 def cache_one_strip_airborne(
     strip_path: Path,
     center_time: pd.Timestamp,
@@ -462,7 +470,7 @@ def cache_one_strip_airborne(
     parts: list[PCData] = []
     for g in granules:
         try:
-            pc = info["parse"](g)
+            pc = _parsed(source, g)
         except Exception as exc:
             print(f"  !! parse failed on {g.name}: {exc}")
             traceback.print_exc()

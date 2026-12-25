@@ -64,7 +64,7 @@ import re
 import sys
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
@@ -88,9 +88,12 @@ from .cache_cs2 import (
 )
 from .strip_selection import FROMFILE_PREFIX, add_dem_id_argument, select_dem_ids
 
-# Remote layout: ``TEMPO_POCA_LI`` (top level = latest baseline) → year →
-# month → region. Swath/EOLIS lives under ``TEMPO_SWATH_*`` and is NOT POCA.
-TEMPO_POCA_LI_REMOTE = "TEMPO_POCA_LI"
+# Remote layout: baseline D (``*_D001.nc``, what the granule stores hold) → year
+# → month → region. ESA moved it here when baseline E became the current one
+# (``TEMPO_POCA_LI/ALONGTRACK``, seen 2026-12-23); do not mix the two in one
+# store, every pass would count twice. Swath/EOLIS lives under
+# ``TEMPO_SWATH_*`` and is NOT POCA.
+TEMPO_POCA_LI_REMOTE = "TEMPO_POCA_Baseline-D/TEMPO_POCA_LI"
 
 # Two ``YYYYmmddTHHMMSS`` tokens appear in both raw-L2 HDR names and TDP_LI
 # granule names (start, stop). One regex parses the time span of either.
@@ -231,7 +234,7 @@ def _prefetch_tempo_month(
     dry_run: bool,
 ) -> dict:
     tag = f"{year}-{month:02d}"
-    counts = {"nc_have": 0, "nc_dl": 0, "nc_match": 0, "bytes_nc": 0}
+    counts = {"nc_have": 0, "nc_dl": 0, "nc_match": 0, "bytes_nc": 0, "l2": 0, "listed": 0}
 
     spans = _relevant_l2_spans_for_month(strip_meta, year, month, hdr_dir,
                                          half_window)
@@ -249,6 +252,7 @@ def _prefetch_tempo_month(
 
     granules = [e for e in entries
                 if e["name"].endswith(".nc") and "TDP_LI" in e["name"]]
+    counts["l2"], counts["listed"] = len(spans), len(granules)
     wanted = []
     for e in granules:
         sp = _name_span(e["name"])
@@ -292,8 +296,9 @@ def prefetch_cryotempo_granules(
     dry_run: bool = False,
     workers: int = 4,
 ) -> dict:
-    r"""Walk ``TEMPO_POCA_LI`` and prefetch the TDP_LI granules whose orbit
-    segment overlaps an in-window strip footprint.
+    r"""Walk :data:`TEMPO_POCA_LI_REMOTE` and prefetch the TDP_LI granules whose
+    orbit segment overlaps an in-window strip footprint. Raises when passes
+    match but the server lists no granule at all (the directory moved).
 
     Spatial matching is delegated to the raw-L2 SARIn HDRs already on disk
     (downloaded by ``cache_cs2``): see :func:`_relevant_l2_spans_for_month`.
@@ -329,7 +334,7 @@ def prefetch_cryotempo_granules(
           flush=True)
 
     half_window = pd.Timedelta(days=time_window_days)
-    totals = {"nc_have": 0, "nc_dl": 0, "nc_match": 0, "bytes_nc": 0}
+    totals = {"nc_have": 0, "nc_dl": 0, "nc_match": 0, "bytes_nc": 0, "l2": 0, "listed": 0}
 
     client = esa_client(timeout=120)   # FTP-TLS by default (io.esa_cs2_ftp)
     n_workers = max(1, min(workers, len(months)))
@@ -363,6 +368,8 @@ def prefetch_cryotempo_granules(
     print(f"    TDP_LI: {totals['nc_have']} cached + {totals['nc_dl']} new "
           f"({totals['bytes_nc']/1e6:.1f} MB downloaded), "
           f"{totals['nc_match']} matched AOI passes")
+    if totals["l2"] and not totals["listed"]:
+        raise RuntimeError(f"no TDP_LI granule listed under {TEMPO_POCA_LI_REMOTE} on the ESA server")
     return totals
 
 
@@ -402,6 +409,92 @@ def discover_cryotempo_granules(
     return keep
 
 
+def _granule_bounds(nc_path: str) -> tuple:
+    pc = read_cryotempo_li_granule(Path(nc_path))
+    if pc is None or pc.size == 0:
+        return Path(nc_path).name, 0, np.nan, np.nan, np.nan, np.nan
+    x, y = np.asarray(pc.x), np.asarray(pc.y)
+    return Path(nc_path).name, pc.size, x.min(), x.max(), y.min(), y.max()
+
+
+def index_granule_bounds(granule_dir: Path, index_csv: Path, *, workers: int = 4) -> pd.DataFrame:
+    r"""EPSG:3031 extent of every TDP_LI granule in the store, kept in ``index_csv``.
+
+    The store covers the whole ice-sheet margin, so most granules inside a strip's time window are nowhere near the
+    strip; with their extents :func:`cache_one_strip` opens only those that can hold points (same output). Granules
+    missing from the file are read and added. Indexed by name; columns ``n, x_min, x_max, y_min, y_max``.
+    """
+    cols = ["name", "n", "x_min", "x_max", "y_min", "y_max"]
+    index_csv = Path(index_csv)
+    have = pd.read_csv(index_csv) if index_csv.exists() else pd.DataFrame(columns=cols)
+    known = set(have.name)
+    new = [str(p) for p in sorted(Path(granule_dir).glob("CS_*TDP_LI*.nc")) if p.name not in known]
+    print(f"  granule index {index_csv.name}: {len(have)} known, {len(new)} to read", flush=True)
+    if new:
+        t0, rows = time.monotonic(), []
+        with ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
+            for i, row in enumerate(ex.map(_granule_bounds, new, chunksize=64), start=1):
+                rows.append(row)
+                if i % 10000 == 0 or i == len(new):
+                    print(f"    {i}/{len(new)} granules ({time.monotonic() - t0:.0f} s)", flush=True)
+        added = pd.DataFrame(rows, columns=cols)
+        have = pd.concat([have, added], ignore_index=True) if len(have) else added
+        tmp = index_csv.with_suffix(f".{os.getpid()}.tmp")
+        have.to_csv(tmp, index=False)
+        os.replace(tmp, index_csv)
+    return have.set_index("name")
+
+
+STORE_FIELDS = ("x", "y", "h", "uncertainty", "backscatter", "surface_type", "reference_dem", "t")
+
+
+def _month_points(job):
+    """The points of one month's granules for which ``inside(x, y)`` holds, as ``root/<month>.parquet``; the number of granules read."""
+    files, out, inside = job
+    parts = []
+    for f in files:
+        pc = read_cryotempo_li_granule(f)
+        if pc is None or pc.size == 0:
+            continue
+        k = inside(np.asarray(pc.x), np.asarray(pc.y))
+        if k.any():
+            parts.append(pd.DataFrame({c: np.asarray(getattr(pc, c))[k] for c in STORE_FIELDS}))
+    t = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame({c: np.zeros(0) for c in STORE_FIELDS})
+    t.sort_values("t").to_parquet(out.with_suffix(".tmp"), index=False, compression="zstd")
+    os.replace(out.with_suffix(".tmp"), out)
+    return len(files), len(t)
+
+
+def build_point_store(granule_dir: Path, granule_index: Path, root: Path, inside, bounds, *, workers: int = 4) -> None:
+    r"""Every TDP_LI point for which ``inside(x, y)`` holds, one Parquet file per month under ``root``.
+
+    For many strips: :func:`cache_one_strip` then reads a year of points in one go (``store=``) instead of opening the
+    hundreds of granules that pass the strip. ``bounds`` (x0, y0, x1, y1) picks the granules by their extent; ``inside``
+    must be picklable. Months already in the store are kept: delete the folder after new granules arrive.
+    """
+    g = index_granule_bounds(granule_dir, granule_index, workers=workers)
+    x0, y0, x1, y1 = bounds
+    near = g.index[(g.x_max >= x0) & (g.x_min <= x1) & (g.y_max >= y0) & (g.y_min <= y1)]
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    month = pd.Series(near, index=[f"{(t := _name_span(n)[0]).year:04d}-{t.month:02d}" for n in near])
+    jobs = [([Path(granule_dir) / n for n in m], root / f"{k}.parquet", inside) for k, m in month.groupby(level=0) if not (root / f"{k}.parquet").exists()]
+    t0, done, points = time.time(), 0, 0
+    with ProcessPoolExecutor(workers) as ex:
+        for i, (n, k) in enumerate(ex.map(_month_points, jobs), start=1):
+            done, points = done + n, points + k
+            if i % 12 == 0 or i == len(jobs):
+                print(f"  CryoTEMPO store: {i}/{len(jobs)} months, {done} granules, {points:,} points ({time.time() - t0:.0f} s)", flush=True)
+
+
+def _points_from_store(store: Path, bounds, t0: pd.Timestamp, t1: pd.Timestamp) -> "PCData | None":
+    x0, y0, x1, y1 = bounds
+    where = [("x", ">=", x0), ("x", "<=", x1), ("y", ">=", y0), ("y", "<=", y1), ("t", ">=", t0.value), ("t", "<", t1.value)]
+    parts = [pd.read_parquet(f, filters=where) for m in pd.period_range(t0, t1, freq="M") if (f := Path(store) / f"{m}.parquet").exists()]
+    t = pd.concat([p for p in parts if len(p)], ignore_index=True) if any(len(p) for p in parts) else None
+    return None if t is None else PCData().from_dict({c: t[c].to_numpy() for c in STORE_FIELDS})
+
+
 def cache_one_strip(
     strip_path: Path,
     center_time: pd.Timestamp,
@@ -419,12 +512,17 @@ def cache_one_strip(
     dist_min_count: int = 80,
     dist_min_spread_ns_m: float = 20_000.0,
     dist_min_spread_ew_m: float = 5_000.0,
+    granule_bounds: pd.DataFrame | None = None,
+    store: Path | None = None,
 ) -> str:
     """Populate the CryoTEMPO cache for one strip.
 
     Returns one of ``ok|skip|fail|empty|sparse`` (same semantics as
     :func:`stereo_melt.coregister.cache_cs2.cache_one_strip`). Output is
-    ``cryotempo_filtered_<dem_id>.h5``.
+    ``cryotempo_filtered_<dem_id>.h5``. ``granule_bounds``
+    (:func:`index_granule_bounds`) skips granules whose extent misses the
+    strip; one it does not list is read. ``store`` (:func:`build_point_store`)
+    takes the points from there; the granules are not opened.
     """
     dem_id = strip_path.stem
     expected = cache_dir / f"cryotempo_filtered_{dem_id}.h5"
@@ -438,12 +536,26 @@ def cache_one_strip(
     t1 = (center_time + pd.Timedelta(days=time_window_days)).strftime("%Y-%m-%d")
     aoi = _strip_bbox(strip_path)
 
-    granules = discover_cryotempo_granules(t0, t1, granule_dir)
-    if not granules:
+    granules = discover_cryotempo_granules(t0, t1, granule_dir) if store is None else []
+    if not granules and store is None:
         print(f"!! no TDP_LI granules in window for {dem_id}; skipping")
         return "fail"
+    if granule_bounds is not None and store is None:
+        x0, y0, x1, y1 = aoi.buffer(strip_crop_buffer_m).bounds
+        g = granule_bounds.reindex([p.name for p in granules])
+        near = (g.x_max >= x0) & (g.x_min <= x1) & (g.y_max >= y0) & (g.y_min <= y1)
+        granules = [p for p, k in zip(granules, near | g.n.isna()) if k]
+        print(f"  {len(granules)} of them reach the strip")
 
     parts: list[PCData] = []
+    if store is not None:
+        near = _points_from_store(store, aoi.buffer(strip_crop_buffer_m).bounds, pd.Timestamp(t0), pd.Timestamp(t1))
+        if near is not None:
+            pc_filt = filter_cryotempo_control(
+                near, bedmachine_path, velocity_path, uncertainty_max=uncertainty_max, rema_residual_gate_m=rema_residual_gate_m,
+                dem_center_date=center_time, displacement_budget_m=displacement_budget_m)
+            if pc_filt.size > 0:
+                parts.append(pc_filt)
     for nc in granules:
         try:
             pc = read_cryotempo_li_granule(nc)
@@ -570,6 +682,8 @@ def run_cache_cryotempo_main(
     args: argparse.Namespace | None = None,
     fetch_window_env: tuple[str, str] | None = None,
     on_aoi_loaded: Callable[[], None] | None = None,
+    granule_index: Path | None = None,
+    store: Path | None = None,
 ) -> int:
     r"""Per-basin entry point. Wires CLI flags to prefetch + per-strip caching.
 
@@ -585,6 +699,11 @@ def run_cache_cryotempo_main(
     hdr_dir : Path
         Shared raw-L2 SARIn HDR store (``<MAIN_DIR>/data/CS2/hdrs``) — reused
         here as the spatial index, NOT re-downloaded.
+    granule_index : Path, optional
+        CSV of granule extents (:func:`index_granule_bounds`), brought up to
+        date after the prefetch, so each strip opens only the granules near it.
+    store : Path, optional
+        Points of :func:`build_point_store`, read instead of the granules.
     """
     if args is None:
         parser = _build_argparser(description)
@@ -634,8 +753,10 @@ def run_cache_cryotempo_main(
             dry_run=args.prefetch_dry_run,
             workers=args.workers,
         )
-        if args.prefetch_only:
-            return 0
+    bounds = (index_granule_bounds(granule_dir, granule_index, workers=args.workers)
+              if granule_index is not None and store is None and not args.prefetch_dry_run else None)
+    if args.prefetch_only and not args.no_prefetch:
+        return 0
 
     n = len(todo)
     counts = {"ok": 0, "skip": 0, "fail": 0, "empty": 0, "sparse": 0}
@@ -657,6 +778,8 @@ def run_cache_cryotempo_main(
             dist_min_count=args.cs2_min_matchups,
             dist_min_spread_ns_m=args.cs2_min_spread_ns_km * 1_000.0,
             dist_min_spread_ew_m=args.cs2_min_spread_ew_km * 1_000.0,
+            granule_bounds=bounds,
+            store=store,
         )
         counts[result] += 1
         print(f"[{i}/{n}] {t.date()}  {p.stem}  -> {result.upper()}  "
