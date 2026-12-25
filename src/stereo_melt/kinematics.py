@@ -56,6 +56,7 @@ SECONDS_PER_YEAR = 86400.0 * 365.25
 def dh_dt(
     stack: xr.DataArray,
     min_count: int = 3,
+    min_span_days: float = 90.0,
     robust: bool = False,
     robust_c: float = 4.685,
     robust_max_iter: int = 8,
@@ -75,6 +76,12 @@ def dh_dt(
         converted to seconds since the earliest sample.
     min_count : int
         Minimum finite samples per pixel; pixels with fewer samples are
+    min_span_days : float
+        Minimum time span (days) between a pixel's first and last finite
+        sample; pixels with a shorter span get NaN. Strips are dated at their
+        acquisition time, so same-day strips are minutes to hours apart, and a
+        pixel seen by nothing else would otherwise get a rate over that span
+        (10^6 m/yr from a 1 m difference over an hour). Default 90 d.
         returned as NaN.
     robust : bool, optional
         If True, refine the OLS fit with iteratively-reweighted-least-
@@ -144,9 +151,11 @@ def dh_dt(
     slope = xp.full((ny, nx), np.nan)
     intercept = xp.full((ny, nx), np.nan)
     n = xp.zeros((ny, nx), dtype=np.int64)
+    span = xp.zeros((ny, nx))
     for sl in blocks:
         y, finite, Yw = load(sl)
         n[sl] = finite.sum(axis=0)
+        span[sl] = (xp.where(finite, T, -xp.inf).max(axis=0) - xp.where(finite, T, xp.inf).min(axis=0))
         if S is None:
             mask = finite.astype("float64")
             Tw = T * mask
@@ -162,7 +171,7 @@ def dh_dt(
         else:
             slope[sl], intercept[sl] = _weighted_line(sums(xp.where(finite, 1.0 / (S * S), 0.0), Yw), nan_scalar)
 
-    bad = n < min_count
+    bad = (n < min_count) | ~(span >= float(min_span_days) * 86400.0)
     slope = xp.where(bad, nan_scalar, slope)
     intercept = xp.where(bad, nan_scalar, intercept)
 

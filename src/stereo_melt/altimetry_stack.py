@@ -22,7 +22,7 @@ import pandas as pd
 import xarray as xr
 
 from .corrections.ibe import _METERS_PER_HPA, _REFERENCE_PRESSURE_HPA, _load_pressure_interpolator
-from .corrections.post_coreg import _build_feathered_floating_mask, _tide_on_stack_grid
+from .corrections.post_coreg import _build_feathered_floating_mask, _tide_fields_on_stack_grid
 from .corrections.tides import apply_tidal_correction_drift
 
 
@@ -56,6 +56,17 @@ def floating_weight_at(xs, ys, grid_x, grid_y, bedmachine_path, fwidth_m: float 
     return w
 
 
+def _spline_at(f, x, y, step=None):
+    """The spline ``f`` at the points; with ``step`` through a grid of that spacing, where the grid has fewer nodes than half the points."""
+    if step:
+        gx, gy = (np.arange(v.min() - 3 * step, v.max() + 4 * step, step) for v in (x, y))
+        if gx.size * gy.size < 0.5 * x.size:
+            from scipy.interpolate import RectBivariateSpline
+            g = f(np.stack(np.meshgrid(gx, gy, indexing="ij"), -1).reshape(-1, 2))
+            return RectBivariateSpline(gx, gy, g.reshape(gx.size, gy.size)).ev(x, y)
+    return f(np.c_[x, y])
+
+
 def correct_tide_ibe(
     df: pd.DataFrame,
     *,
@@ -69,6 +80,7 @@ def correct_tide_ibe(
     z: str = "elevation",
     pass_col: str = "pass_id",
     tide_points: int = 600,
+    spline_step_m: float | None = None,
     apply: bool = True,
     verbose: bool = True,
 ) -> pd.DataFrame:
@@ -86,7 +98,9 @@ def correct_tide_ibe(
     fills the points where CATS2008 has no value (pyTMD returns NaN outside
     the model's ocean mask), as the strips' thin-plate fill does; a pass with
     no model coverage at all takes the strips' own coarse-grid fill at the
-    pass time. ``tide_valid`` flags points whose nearest model sample had a
+    pass time. With ``spline_step_m`` that spline is evaluated on a grid of this
+    spacing and read by the points from there (2 km: the same tide to a tenth of a
+    millimetre, many times faster for swaths). ``tide_valid`` flags points whose nearest model sample had a
     value; a pass with no point inside the floating mask is skipped (its
     correction is zero; ``tide`` reads 0). Adds ``tide``, ``tide_valid``, ``ibe`` and ``float_w`` columns; with
     ``apply=False`` they are only recorded (for a product whose tide status
@@ -109,7 +123,7 @@ def correct_tide_ibe(
     sval = dict(zip(allS.tolist(), model.tolist()))
     tide = np.zeros(len(out))
     valid = np.zeros(len(out), bool)
-    n_fallback = 0
+    fill = []                                         # (time, points) of passes with too few model samples
     for p, idx in groups.items():
         if not (w[idx] > 0).any():                    # a pass on grounded ice only: the correction is 0 x tide
             continue
@@ -120,16 +134,18 @@ def correct_tide_ibe(
         valid[idx] = ok[near]
         if ok.sum() >= 20:
             f = RBFInterpolator(np.c_[xs[S][ok], ys[S][ok]], v[ok], kernel="thin_plate_spline", degree=1)
-            tide[idx] = f(np.c_[xs[idx], ys[idx]])
+            tide[idx] = _spline_at(f, xs[idx], ys[idx], spline_step_m)
         else:
-            field = _tide_on_stack_grid(np.asarray(grid_x, float), np.asarray(grid_y, float),
-                                        np.datetime64(pd.Timestamp(int(np.median(t[idx].astype("int64"))))),
-                                        tide_model=tide_model, tide_model_dir=tide_model_dir, grid_step_m=2000.0)
-            row, col, inside = _cells(xs[idx], ys[idx], grid_x, grid_y)
-            vals = np.zeros(idx.size)
-            vals[inside] = field[row[inside], col[inside]]
-            tide[idx] = vals
-            n_fallback += 1
+            fill.append((np.datetime64(pd.Timestamp(int(np.median(t[idx].astype("int64"))))), idx))
+    if fill:                                          # one model load for all of them
+        for ks, fields in _tide_fields_on_stack_grid(np.asarray(grid_x, float), np.asarray(grid_y, float), [c for c, _ in fill],
+                                                     tide_model=tide_model, tide_model_dir=tide_model_dir, grid_step_m=2000.0):
+            for k, field in zip(ks, fields):
+                idx = fill[k][1]
+                row, col, inside = _cells(xs[idx], ys[idx], grid_x, grid_y)
+                vals = np.zeros(idx.size)
+                vals[inside] = field[row[inside], col[inside]]
+                tide[idx] = vals
     interp = _load_pressure_interpolator(climate_cache_path, "surface_pressure")
     t_s = (t.astype("datetime64[s]") - np.datetime64("1970-01-01T00:00:00")) / np.timedelta64(1, "s")
     p_hpa = interp(np.column_stack([t_s.astype(float), np.zeros(len(out)), np.zeros(len(out))]))
@@ -147,7 +163,7 @@ def correct_tide_ibe(
               f"tide {np.percentile(tide[fl], 5) if fl.any() else 0:+.2f}..{np.percentile(tide[fl], 95) if fl.any() else 0:+.2f} m "
               f"(5-95 %), IBE {np.percentile(ibe, 5):+.3f}..{np.percentile(ibe, 95):+.3f} m"
               f"; {(~valid).mean() * 100:.0f}% of points outside the CATS2008 ocean mask filled by spline"
-              + (f" ({n_fallback} passes from the coarse-grid fill)" if n_fallback else "")
+              + (f" ({len(fill)} passes from the coarse-grid fill)" if fill else "")
               + (f"; {n_out} points outside the ERA5 cube got NO IBE" if n_out else ""), flush=True)
     return out
 
@@ -188,7 +204,7 @@ def grid_passes(
     idx = {p: k for k, p in enumerate(per.index)}
     cr = cell.reset_index()
     cr = cr[cr.p.isin(idx)]
-    cube[cr.p.map(idx).to_numpy(), cr.r.to_numpy(), cr.c.to_numpy()] = cr["median"].to_numpy(np.float32)
+    cube[cr.p.map(idx).to_numpy(np.intp), cr.r.to_numpy(), cr.c.to_numpy()] = cr["median"].to_numpy(np.float32)
     cmad = mad.groupby(level=0).median().reindex(per.index)
     times = pd.to_datetime(per.t.to_numpy()).to_numpy("datetime64[ns]")
     da = xr.DataArray(
@@ -235,8 +251,26 @@ def merge_epochs(dem_stack: xr.DataArray, *others: xr.DataArray) -> xr.DataArray
                 vals = np.full(o.sizes["time"], np.nan if kind == "f" else (False if kind == "b" else -1),
                                dtype=dem_stack[c].dtype)
             o = o.assign_coords({c: ("time", vals)})
-        parts.append(o.astype(dem_stack.dtype).rename(dem_stack.name))
-    merged = xr.concat(parts, dim="time", coords="minimal", compat="override", join="exact").sortby("time")
+        parts.append(o.rename(dem_stack.name))
+    # one array, filled in time order: a big shelf has 10,000 epochs, and a concat and a sort of dense copies need four times that
+    order = np.argsort(np.concatenate([p["time"].values for p in parts]), kind="stable")
+    row = np.empty(order.size, np.intp)
+    row[order] = np.arange(order.size)
+    cube = np.empty((order.size, dem_stack.sizes["y"], dem_stack.sizes["x"]), dem_stack.dtype)
+    end = 0
+    for p in parts:
+        v = p.transpose("time", "y", "x")
+        for k in range(0, v.sizes["time"], 64):
+            cube[row[end + k:end + min(k + 64, v.sizes["time"])]] = v[k:k + 64].values
+        end += v.sizes["time"]
+    coords = {c: (v.dims, v.values) for c, v in dem_stack.coords.items() if "time" not in v.dims}
+    for c in ("time", "dem_id", *per_epoch):
+        if c == "time" or c in dem_stack.coords:
+            v = [p[c].values for p in parts]
+            if any(q.dtype.kind == "O" for q in v):
+                v = [q.astype(object) for q in v]
+            coords[c] = ("time", np.concatenate(v)[order])
+    merged = xr.DataArray(cube, dims=("time", "y", "x"), coords=coords, name=dem_stack.name)
     merged.attrs = dict(dem_stack.attrs)
     merged.attrs["altimetry_sources"] = ", ".join(str(o.attrs.get("source")) for o in others)
     return merged
