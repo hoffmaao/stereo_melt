@@ -42,6 +42,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -264,12 +265,16 @@ def run_align_strips_main(
     default_cs2_source: str = "cryotempo",
     description: str | None = None,
     args: argparse.Namespace | None = None,
+    min_free_gb: float = MIN_FREE_GB_FLOOR,
 ) -> int:
     r"""Per-basin entry point for batch ASP coregistration.
 
     Parameters are the basin-config surface; ``basin`` is the package
-    name (e.g. ``"pig"``) used only in help/hint text. Returns a process
-    exit code (0 ok, 1 = nothing succeeded out of a non-empty batch).
+    name (e.g. ``"pig"``) used only in help/hint text. No strip is started
+    while the output disk has less than ``min_free_gb`` free. Every attempt adds
+    a row to ``<asp root>/align_status.csv`` (``dem_id, ok, seconds, finished``).
+    Returns a process exit code (0 ok, 1 = nothing succeeded out of a non-empty
+    batch, 2 = stopped at the disk floor; rerun to resume).
     """
     if description is None:
         description = f"Batch ASP coregistration of downloaded REMA strips ({basin})."
@@ -459,8 +464,8 @@ def run_align_strips_main(
     print(f"\nDisk budget: {free_gb:.0f} GB free at {asp_root}; "
           f"projected need {projected_gb:.0f} GB "
           f"({n_total} strips × {PER_STRIP_GB} GB/strip).")
-    if free_gb - projected_gb < MIN_FREE_GB_FLOOR:
-        print(f"  ⚠  margin would dip below {MIN_FREE_GB_FLOOR:.0f} GB; "
+    if free_gb - projected_gb < min_free_gb:
+        print(f"  ⚠  margin would dip below {min_free_gb:.0f} GB; "
               f"loop will abort early if free space hits the floor mid-run.")
 
     common = dict(
@@ -475,60 +480,75 @@ def run_align_strips_main(
         inv_var_base_count=args.inv_var_base_count,
     )
 
+    n_ok = n_done = 0
+    at_floor = False
+
+    def _below_floor() -> bool:
+        free = _disk_free_gb(asp_root)
+        if free >= min_free_gb:
+            return False
+        print(f"\n!! free space {free:.0f} GB < floor {min_free_gb:.0f} GB; starting no more strips "
+              f"({n_total - n_started} of {n_total} left).", flush=True)
+        return True
+
+    def _controls(stem: str) -> dict:
+        return dict(cs2_h5_path=_cs2_h5_for(stem), atm_csv_path=_atm_csv_for(stem),
+                    lvis_csv_path=_lvis_csv_for(stem), glas_csv_path=_glas_csv_for(stem))
+
+    status_csv = asp_root / "align_status.csv"
+
+    def _record(stem: str, ok: bool, t_start: float) -> None:
+        new = not status_csv.exists()
+        with open(status_csv, "a") as fh:
+            fh.write(("dem_id,ok,seconds,finished\n" if new else "")
+                     + f"{stem},{int(ok)},{time.time() - t_start:.0f},{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+
+    n_started = 0
     if args.parallel > 1:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
+        from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
         print(f"\nParallel align with {args.parallel} workers over {n_total} strips...")
-        n_ok = 0
-        n_done = 0
         with ProcessPoolExecutor(max_workers=args.parallel) as ex:
-            futures = {
-                ex.submit(
-                    align_one, p, t, asp_root,
-                    cs2_h5_path=_cs2_h5_for(p.stem),
-                    atm_csv_path=_atm_csv_for(p.stem),
-                    lvis_csv_path=_lvis_csv_for(p.stem),
-                    glas_csv_path=_glas_csv_for(p.stem),
-                    **common,
-                ): (p, t)
-                for p, t in todo
-            }
-            for fut in as_completed(futures):
-                p, t = futures[fut]
-                n_done += 1
-                try:
-                    ok = fut.result()
-                except Exception as exc:
-                    print(f"!! worker raised for {p.name}: {exc}")
-                    ok = False
-                if ok:
-                    n_ok += 1
-                tag = "OK" if ok else "FAIL"
-                print(f"[{n_done}/{n_total}] {t.date()}  {p.stem}  -> {tag}  "
-                      f"(running tally: {n_ok} ok)")
+            running: dict = {}
+            while True:
+                # One strip per free worker, so the disk floor is checked before every start.
+                while n_started < n_total and len(running) < args.parallel and not at_floor:
+                    at_floor = _below_floor()
+                    if not at_floor:
+                        p, t = todo[n_started]
+                        n_started += 1
+                        running[ex.submit(align_one, p, t, asp_root, **_controls(p.stem), **common)] = (p, t, time.time())
+                if not running:
+                    break
+                for fut in wait(running, return_when=FIRST_COMPLETED).done:
+                    p, t, t_start = running.pop(fut)
+                    n_done += 1
+                    try:
+                        ok = fut.result()
+                    except Exception as exc:
+                        print(f"!! worker raised for {p.name}: {exc}")
+                        ok = False
+                    n_ok += bool(ok)
+                    _record(p.stem, ok, t_start)
+                    print(f"[{n_done}/{n_total}] {t.date()}  {p.stem}  -> {'OK' if ok else 'FAIL'}  "
+                          f"(running tally: {n_ok} ok)", flush=True)
     else:
-        n_ok = 0
-        for i, (p, t) in enumerate(todo, start=1):
-            free_gb = _disk_free_gb(asp_root)
-            if free_gb < MIN_FREE_GB_FLOOR:
-                print(f"\n!! free space {free_gb:.0f} GB < floor "
-                      f"{MIN_FREE_GB_FLOOR:.0f} GB; aborting batch with "
-                      f"{n_total - i + 1} strips remaining.")
+        for p, t in todo:
+            at_floor = _below_floor()
+            if at_floor:
                 break
-            print(f"\n[{i}/{n_total}] starting (free: {free_gb:.0f} GB)...")
-            if align_one(
-                p, t, asp_root,
-                cs2_h5_path=_cs2_h5_for(p.stem),
-                atm_csv_path=_atm_csv_for(p.stem),
-                lvis_csv_path=_lvis_csv_for(p.stem),
-                glas_csv_path=_glas_csv_for(p.stem),
-                **common,
-            ):
-                n_ok += 1
+            n_started += 1
+            print(f"\n[{n_started}/{n_total}] starting (free: {_disk_free_gb(asp_root):.0f} GB)...")
+            t_start = time.time()
+            ok = align_one(p, t, asp_root, **_controls(p.stem), **common)
+            n_ok += bool(ok)
+            _record(p.stem, ok, t_start)
 
     print(f"\n=== batch summary: {n_ok}/{n_total} succeeded"
           + (f" ({n_skipped_no_control} more skipped upfront: no altimetric control)"
              if n_skipped_no_control else "")
           + " ===")
+    if at_floor:
+        return 2
     if n_total > 0 and n_ok == 0:
         return 1
     return 0
