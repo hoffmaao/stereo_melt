@@ -95,7 +95,7 @@ def out_path(method: str, split: str, tag: str = TAG) -> Path:
 
 
 def load_inputs(tag: str, window: tuple[int, int, int, int] | None = None, split: str = "full",
-                crop: bool = False):
+                crop: bool = False, split_ref: str = ""):
     """Masked stack + velocity, SMB, firn on the basin grid (``window``: rows/cols to keep).
 
     ``crop`` keeps the floating mask's bounding box plus a margin wider than any filter
@@ -104,17 +104,21 @@ def load_inputs(tag: str, window: tuple[int, int, int, int] | None = None, split
     bit-identical, the divergence to rounding); returns the full grid's (y, x) as the
     last element for writing back.
     """
-    from pig.run_melt import (apply_min_extent, load_floating_mask, load_smb_on_grid,
+    from pig.run_melt import (_maybe_smooth_velocity, apply_min_extent, load_floating_mask, load_smb_on_grid,
                               load_stack, load_velocity_on_grid)
     from stereo_melt.io.bedmachine import load_firn_on_grid
     # a half-stack is dealt per source (strips, then each altimetry source) before any pass is
     # referenced to the strips, so the halves share no data; DEM-only stacks split as before
-    epochs = None if split == "full" else (lambda s: s.isel(time=split_index(s, split)))
+    ref = split_ref_ids(split_ref) if split_ref and split != "full" else None
+    epochs = None if split == "full" else (lambda s: s.isel(time=split_index(s, split, ref)))
     stack = load_stack(f"pig_stack_250m_{tag}", epochs=epochs)
     floating = apply_min_extent(load_floating_mask(stack), f"_250m_{tag}",
                                 str(config.START_TIME), str(config.END_TIME))
     stack = stack.where(floating)
     vx, vy, vel_source = load_velocity_on_grid(stack)
+    vx, vy, vsm = _maybe_smooth_velocity(vx, vy)              # opt-in PIG_VEL_SMOOTH_KM, as run_melt
+    if vsm:
+        vel_source = f"{vel_source} + {vsm:g} km Gaussian"
     a_dot = load_smb_on_grid(stack)
     firn = load_firn_on_grid(stack, config.BEDMACHINE_NC)
     full = (stack.y.values, stack.x.values)
@@ -132,9 +136,29 @@ def load_inputs(tag: str, window: tuple[int, int, int, int] | None = None, split
     return stack, vx, vy, a_dot, firn, vel_source, full
 
 
-def split_index(stack: xr.DataArray, split: str) -> np.ndarray:
+def split_index(stack: xr.DataArray, split: str, ref: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+    """Epochs of a half-stack: alternate in time. ``ref``: the (A, B) ``dem_id`` sets of a reference stack's split,
+    so a stack variant that dropped strips is split on the reference partition (dropping one strip otherwise
+    re-deals every later epoch to the other half, and the half-split noise compares different partitions);
+    epochs the reference lacks alternate among themselves."""
     order = np.argsort(stack.time.values)
-    return {"full": np.sort(order), "A": np.sort(order[0::2]), "B": np.sort(order[1::2])}[split]
+    if split == "full":
+        return np.sort(order)
+    k = 0 if split == "A" else 1
+    if ref is None:
+        return np.sort(order[k::2])
+    ids = stack.dem_id.values.astype(str)
+    known = np.isin(ids, ref[0]) | np.isin(ids, ref[1])
+    new = order[~known[order]]
+    return np.sort(np.r_[np.flatnonzero(np.isin(ids, ref[k])), new[k::2]])
+
+
+def split_ref_ids(tag: str) -> tuple[np.ndarray, np.ndarray]:
+    """The (A, B) ``dem_id`` sets of stack ``tag``'s own split (for ``--split-ref``)."""
+    from pig.run_melt import load_stack
+    st = load_stack(f"pig_stack_250m_{tag}")
+    ids = st.dem_id.values.astype(str)
+    return ids[split_index(st, "A")], ids[split_index(st, "B")]
 
 
 def solve(method: str, st: xr.DataArray, vx, vy, a_dot, firn, verbose: bool = True) -> xr.Dataset:
@@ -183,7 +207,8 @@ def solve(method: str, st: xr.DataArray, vx, vy, a_dot, firn, verbose: bool = Tr
 def run_one(args) -> int:
     t0 = time.time()
     window = tuple(int(v) for v in args.window.split(",")) if args.window else None
-    st, vx, vy, a_dot, firn, vel_source, full = load_inputs(args.tag, window, args.split, crop=args.crop)
+    st, vx, vy, a_dot, firn, vel_source, full = load_inputs(args.tag, window, args.split, crop=args.crop,
+                                                            split_ref=args.split_ref)
     print(f"[{args.method}/{args.split}] {st.sizes['time']} epochs; "
           f"grid {st.sizes['y']}x{st.sizes['x']}; velocity {vel_source[:60]}", flush=True)
     ds = solve(args.method, st, vx, vy, a_dot, firn)
@@ -191,7 +216,8 @@ def run_one(args) -> int:
     print(f"[{args.method}/{args.split}] {int(np.isfinite(m).sum())} finite px; flux "
           f"{-np.nansum(m) * PX_AREA * RHO_I_FLUX / 1e12:.1f} Gt/yr; accretion>+2 "
           f"{np.nanmean(m[np.isfinite(m)] > 2) * 100:.1f}%  ({time.time() - t0:.0f}s)", flush=True)
-    ds.attrs.update(method=args.method + args.label, split=args.split, tag=args.tag, velocity=vel_source,
+    ds.attrs.update(method=args.method + args.label, split=args.split, split_ref=args.split_ref, tag=args.tag,
+                    velocity=vel_source,
                     alt_stacks=os.environ.get("PIG_ALT_STACKS", ""), epoch_weights=os.environ.get("PIG_EPOCH_WEIGHTS", ""),
                     alt_edit_k=os.environ.get("PIG_ALT_EDIT_K", "4") if os.environ.get("PIG_ALT_STACKS") else "",
                     n_epochs=int(st.sizes["time"]), window=json.dumps(window),
@@ -435,6 +461,8 @@ def main() -> int:
                          "grid: dH/dt and H-bar bit-identical, melt to 1e-10 m/yr (finite-difference rounding), a "
                          "fraction of the memory -- for stacks with altimetry merged in")
     ap.add_argument("--label", default="", help="output-name suffix, e.g. _alt for a run with PIG_ALT_STACKS set")
+    ap.add_argument("--split-ref", default="", help="split the halves on this stack tag's partition (by dem_id), "
+                    "to compare a stack variant that dropped strips on the same halves; pair with a --label")
     ap.add_argument("--extra", nargs="*", default=[],
                     help="more runs to score: a labelled method (eulerian_alt) or method@tag for a run on "
                          "another stack variant (eulerian@is2ctempo_sheltilt_qcey_tidetime)")
