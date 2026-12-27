@@ -17,7 +17,7 @@ Penetration/volume-scattering bias is **not** removed by CryoTEMPO, so the
 correction (our value-add); ``uncertainty`` weights the points in ASP
 ``pc_align``; ``reference_dem`` gives a cheap blunder screen.
 
-Files: ``TEMPO_POCA_LI/<YYYY>/<MM>/ANTARC/CS_OFFL_SIR_TDP_LI_ANTARC_*.nc``
+Files: ``TEMPO_POCA_Baseline-D/TEMPO_POCA_LI/<YYYY>/<MM>/ANTARC/CS_OFFL_SIR_TDP_LI_ANTARC_*.nc``
 on ``science-pds.cryosat.esa.int`` — the same server + auth as the raw L2,
 so :mod:`stereo_melt.io.esa_cs2_https` downloads them unchanged.
 """

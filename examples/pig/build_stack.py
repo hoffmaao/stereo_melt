@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from stereo_melt.io.strip import acquisition_times
 from stereo_melt.stack import build_stack, save_stack
 
 from pig import config
@@ -46,7 +47,8 @@ DATE_RE = re.compile(r"_(\d{8})_")
 
 
 def _extract_date(path: Path) -> pd.Timestamp:
-    """Extract the acquisition date from a REMA/SETSM strip filename."""
+    """The acquisition DATE in a REMA/SETSM strip filename (00:00 UTC; the time of day is in the
+    strip's metadata file, see :func:`stereo_melt.io.strip.acquisition_times`)."""
     m = DATE_RE.search(path.name)
     if not m:
         raise ValueError(f"Could not extract date from {path.name!r}")
@@ -88,6 +90,12 @@ def list_aligned_dems(
                 continue
             seen.add(stem)
             matches.append((p, t, variant))
+    # The file name dates a strip at 00:00 UTC; the stack's time is the acquisition time from the
+    # PGC metadata file (the midpoint of the pair's two image times), which the tide and inverse
+    # barometer corrections of stage 5a and every later use of the epoch time see.
+    times = acquisition_times([stem for stem, _ in ((p.name.replace("-trans_reference-DEM.tif", ""), 0)
+                                                    for p, _, _ in matches)], config.STRIPS_DIR)
+    matches = [(p, t, v) for (p, _, v), t in zip(matches, times)]
     matches.sort(key=lambda r: r[1])
     return matches
 
@@ -555,13 +563,8 @@ def main(
     stack = stack.assign_coords(source_variant=("time", sorted_variants))
 
     # Per-slice DEM identity (SETSM strip id), aligned to the same sortby("time")
-    # order. This is the keystone for *strip-level* bad-epoch dropping: REMA
-    # filenames carry no time-of-day, so _extract_date normalizes many same-day
-    # strips to one timestamp (e.g. 13 strips -> 2020-03-26). A date-keyed drop
-    # then discards clean same-day siblings along with the one bad strip. dem_id
-    # is the unique per-strip key that restores Shean 2019's per-DEM rejection
-    # granularity (his WV/altimetry DEMs were sub-minute-unique, so date==DEM for
-    # him; ours are not). Consumed by stack.load_basin_stack(bad_strips=...).
+    # order: the key for strip-level rejection (stack.load_basin_stack(bad_strips=...)),
+    # which a date-keyed drop cannot do for same-day strips.
     dem_ids = np.asarray(
         [p.name.replace("-trans_reference-DEM.tif", "") for p in paths]
     )[order]

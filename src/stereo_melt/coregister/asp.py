@@ -25,10 +25,11 @@ import shutil
 
 import numpy as np
 import pandas as pd
+import rasterio
 from distutils.spawn import find_executable
 
 from .. import asp_binder_utils as asp_utils
-from ..io.strip import load_strip
+from ..io.strip import strip_footprint
 from .control_source import write_sources_sidecar
 from .reference import extract_rock_elevations_from_mosaics
 
@@ -472,11 +473,14 @@ def align_strip_with_asp(
     nodata_value = -9999.0
     pointcloud = candidates[0]
     print(f"Gridding pointcloud {pointcloud} at {tr} m/px")
+    # A DEM under its final name counts as aligned, so it gets that name only once it is whole.
+    partial = alignment_dir + "-partial"
     point2dem_call = (
-        f"{point2dem} --tr {tr} --t_srs '{tsrs}' --nodata-value {nodata_value} {pointcloud}"
+        f"{point2dem} --tr {tr} --t_srs '{tsrs}' --nodata-value {nodata_value} -o {partial} {pointcloud}"
     )
     asp_utils.run_bash_command(point2dem_call, verbose=verbose)
-    aligned_dem = glob.glob(alignment_dir + "*-DEM.tif")[0]
+    aligned_dem = alignment_dir + "-trans_reference-DEM.tif"
+    os.replace(partial + "-DEM.tif", aligned_dem)
     print(f"DEM saved at {aligned_dem}")
 
     geodiff = find_executable("geodiff")
@@ -757,7 +761,7 @@ def align_strip(
     model : str
         Tidal model name (reserved; applied downstream).
     center_time : datetime-like, optional
-        Strip center datetime.
+        Strip center datetime (reserved).
     aoi_polygon : shapely.geometry.Polygon, optional
         Study-area polygon in EPSG:3031, used as a sanity check on the
         strip footprint. If the strip does not intersect the AOI at all
@@ -768,11 +772,10 @@ def align_strip(
 
     Returns
     -------
-    dict
-        Loaded aligned DEM strip (see :func:`stereo_melt.io.strip.load_strip`).
+    str
+        Path of the aligned DEM. Neither the strip nor the aligned DEM is read into memory.
     """
-    strip, strip_boundary = load_strip(file_path, center_time=center_time)
-    center_time = pd.Timestamp(strip["strip_date"])
+    strip_boundary = strip_footprint(file_path)
 
     if aoi_polygon is not None and not strip_boundary.intersects(aoi_polygon):
         raise ValueError(
@@ -880,8 +883,11 @@ def align_strip(
         rock_elevation_csv = None
 
     print("🔄 Aligning DEM strip using ASP with combined altimetric control...")
+    with rasterio.open(file_path) as strip:
+        tr = max(1, round(strip.res[0]))                     # the aligned DEM keeps the strip's own pixel (2 m, or an overview's 8 or 16 m)
     aligned_dem_path = align_strip_with_asp(
         file_path=file_path,
+        tr=tr,
         rock_csv=rock_elevation_csv,
         icesat2_csv=icesat2_file,
         cs2_csv=cs2_csv,
@@ -897,11 +903,8 @@ def align_strip(
     if not os.path.exists(aligned_dem_path):
         raise ValueError("❌ ASP alignment failed. Skipping strip.")
 
-    print("🔄 Loading aligned DEM strip...")
-    strip_aligned, strip_aligned_boundary = load_strip(aligned_dem_path, center_time=center_time)
-
     print(f"✅ Coregistration complete for strip {aligned_dem_path}")
-    return strip_aligned
+    return aligned_dem_path
 
 
 

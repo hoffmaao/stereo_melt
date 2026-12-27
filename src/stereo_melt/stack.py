@@ -18,14 +18,20 @@ surface for the mass-budget stages in :mod:`stereo_melt.freeboard`,
 from __future__ import annotations
 
 import time
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Iterable
 
 import numpy as np
 import pandas as pd
+import rasterio
 import rioxarray  # noqa: F401 - registers the .rio accessor on xarray objects
 import xarray as xr
 from rasterio.enums import Resampling
+from rasterio.transform import from_origin
+from rasterio.vrt import WarpedVRT
+from rasterio.warp import reproject
 
 __all__ = [
     "target_grid",
@@ -66,67 +72,58 @@ def target_grid(
     return x, y
 
 
+def _warp_band(path, tx, ty, resampling, crs, src_crs, masked=False) -> np.ndarray:
+    r"""Band 1 of a raster on the ``(tx, ty)`` grid, read block by block (a 2 m strip can exceed 12 GB in memory).
+
+    ``masked`` gives float32 with NaN for no data, and shows GDAL the source that way too: with a numeric no-data
+    value it drops every cell whose kernel reaches past the raster's edge.
+    """
+    res = float(tx[1] - tx[0])
+    with rasterio.open(path) as src:
+        src_crs = src_crs or src.crs
+        nodata = np.nan if masked else 255 if src.nodata is None else src.nodata
+        out = np.full((len(ty), len(tx)), nodata, dtype="float32" if masked else src.dtypes[0])
+        grid = dict(src_crs=src_crs, dst_crs=crs, dst_transform=from_origin(tx[0] - res / 2, ty[0] + res / 2, res, res),
+                    dst_nodata=nodata, resampling=resampling)
+        if masked:
+            with WarpedVRT(src, src_crs=src_crs, crs=src_crs, transform=src.transform, width=src.width,
+                           height=src.height, src_nodata=src.nodata, nodata=np.nan) as view:
+                reproject(rasterio.band(view, 1), out, src_nodata=np.nan, **grid)
+        else:
+            reproject(rasterio.band(src, 1), out, **grid)
+    return out
+
+
 def _open_and_reproject(
     path,
+    quality,
     tx: np.ndarray,
     ty: np.ndarray,
     resampling: Resampling = Resampling.bilinear,
     crs: str = "EPSG:3031",
     src_crs_override: str | None = None,
-    matchtag_path=None,
-    bitmask_path=None,
     matchtag_keep=(1,),
     bitmask_keep=(0, 2),
-) -> xr.DataArray:
-    r"""Open a DEM and reproject-match it onto the target ``(tx, ty)`` grid.
+) -> np.ndarray:
+    r"""A DEM on the target ``(tx, ty)`` grid, NaN where it has no data.
 
     ``src_crs_override`` lets the caller force the source CRS, which is
     useful when the raster ships with a generic ``LOCAL_CS`` tag (as
     ASP ``pc_align`` outputs do) that PROJ can't reproject from.
 
-    If ``matchtag_path`` and/or ``bitmask_path`` are provided, the PGC
-    quality filter (matchtag in ``matchtag_keep`` AND bitmask in
-    ``bitmask_keep``, mirroring ``altimetryFit/pgc_2m_dem.py``) is
-    applied on the target grid after reprojection. Companion rasters
+    ``quality`` is ``(matchtag_path, bitmask_path)`` (either may be None)
+    or None: the PGC quality filter (matchtag in ``matchtag_keep`` AND
+    bitmask in ``bitmask_keep``, mirroring ``altimetryFit/pgc_2m_dem.py``)
+    is applied on the target grid after reprojection. Companion rasters
     are reprojected with nearest-neighbour resampling so flag values
     are preserved.
     """
-    dem = rioxarray.open_rasterio(path, masked=True)
-    if "band" in dem.dims:
-        dem = dem.squeeze("band", drop=True)
-    if src_crs_override is not None:
-        dem = dem.rio.write_crs(src_crs_override)
-    tmpl = xr.DataArray(
-        np.zeros((len(ty), len(tx)), dtype="float32"),
-        coords={"y": ty, "x": tx},
-        dims=("y", "x"),
-    ).rio.write_crs(crs)
-    dem_target = dem.rio.reproject_match(tmpl, resampling=resampling)
-
-    keep = None
-    if matchtag_path is not None:
-        mt = rioxarray.open_rasterio(matchtag_path, masked=False)
-        if "band" in mt.dims:
-            mt = mt.squeeze("band", drop=True)
-        if src_crs_override is not None:
-            mt = mt.rio.write_crs(src_crs_override)
-        mt_t = mt.rio.reproject_match(tmpl, resampling=Resampling.nearest)
-        mt_keep = np.isin(mt_t.values, list(matchtag_keep))
-        keep = mt_keep if keep is None else (keep & mt_keep)
-    if bitmask_path is not None:
-        bm = rioxarray.open_rasterio(bitmask_path, masked=False)
-        if "band" in bm.dims:
-            bm = bm.squeeze("band", drop=True)
-        if src_crs_override is not None:
-            bm = bm.rio.write_crs(src_crs_override)
-        bm_t = bm.rio.reproject_match(tmpl, resampling=Resampling.nearest)
-        bm_keep = np.isin(bm_t.values, list(bitmask_keep))
-        keep = bm_keep if keep is None else (keep & bm_keep)
-    if keep is not None:
-        vals = dem_target.values.astype("float32")
-        vals[~keep] = np.nan
-        dem_target = dem_target.copy(data=vals)
-    return dem_target
+    dem = _warp_band(path, tx, ty, resampling, crs, src_crs_override, masked=True)
+    for companion, allowed in zip(quality or (None, None), (matchtag_keep, bitmask_keep)):
+        if companion is not None:
+            flags = _warp_band(companion, tx, ty, Resampling.nearest, crs, src_crs_override)
+            dem[~np.isin(flags, list(allowed))] = np.nan
+    return dem
 
 
 def build_stack(
@@ -143,6 +140,7 @@ def build_stack(
     quality_files: list | None = None,
     matchtag_keep=(1,),
     bitmask_keep=(0, 2),
+    workers: int = 1,
 ) -> xr.DataArray:
     r"""Return a ``(time, y, x)`` stack from corrected DEM GeoTIFFs.
 
@@ -177,6 +175,8 @@ def build_stack(
         Whitelist values for the quality filter. Defaults: matchtag
         ``{1}`` (stereo matched), bitmask ``{0, 2}`` (clean + water,
         excluding edges and clouds).
+    workers : int
+        Processes that reproject strips side by side. Defaults to 1.
 
     Returns
     -------
@@ -201,27 +201,26 @@ def build_stack(
     )
     t0 = time.time()
     print_every = max(1, n // 20)
-    layers = []
-    for i, p in enumerate(paths):
-        mt_path, bm_path = (None, None)
-        if quality_files is not None and quality_files[i] is not None:
-            mt_path, bm_path = quality_files[i]
-        layers.append(_open_and_reproject(
-            p, tx, ty, resampling, crs, src_crs_override,
-            matchtag_path=mt_path, bitmask_path=bm_path,
-            matchtag_keep=matchtag_keep, bitmask_keep=bitmask_keep,
-        ))
-        if (i + 1) % print_every == 0 or i == n - 1:
-            elapsed = time.time() - t0
-            rate = (i + 1) / max(elapsed, 1e-6)
-            eta = (n - (i + 1)) / max(rate, 1e-6)
-            print(
-                f"    reproject: {i + 1}/{n} strips  "
-                f"elapsed={elapsed:.1f}s  rate={rate:.2f} strips/s  eta={eta:.0f}s",
-                flush=True,
-            )
-    ts = pd.to_datetime(times)
-    stack = xr.concat(layers, dim=pd.Index(ts, name="time"))
+    one = partial(_open_and_reproject, tx=tx, ty=ty, resampling=resampling, crs=crs, src_crs_override=src_crs_override,
+                  matchtag_keep=matchtag_keep, bitmask_keep=bitmask_keep)
+    data = np.empty((n, len(ty), len(tx)), dtype="float32")
+    pool = ProcessPoolExecutor(workers) if workers > 1 else None
+    try:
+        for i, layer in enumerate((pool.map if pool else map)(one, paths, quality_files or [None] * n)):
+            data[i] = layer
+            if (i + 1) % print_every == 0 or i == n - 1:
+                elapsed = time.time() - t0
+                rate = (i + 1) / max(elapsed, 1e-6)
+                eta = (n - (i + 1)) / max(rate, 1e-6)
+                print(
+                    f"    reproject: {i + 1}/{n} strips  "
+                    f"elapsed={elapsed:.1f}s  rate={rate:.2f} strips/s  eta={eta:.0f}s",
+                    flush=True,
+                )
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
+    stack = xr.DataArray(data, dims=("time", "y", "x"), coords={"time": pd.to_datetime(times), "y": ty, "x": tx})
     stack = stack.sortby("time")
     stack.rio.write_crs(crs, inplace=True)
     return stack

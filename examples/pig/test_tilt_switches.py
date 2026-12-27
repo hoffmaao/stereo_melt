@@ -17,6 +17,8 @@ T2  ``PIG_SOURCES=nocorr`` appends the no-control root LAST (so a granule that
     also has a real alignment keeps the aligned version) and, because that root
     is active, Ez and the P3 gate resolve by ``dem_id``: the control-free layer
     keeps its full x/y fit instead of inheriting the aligned strip's verdict.
+    ``PIG_SOURCES`` is a comma list; ``stac`` (aligned STAC strips) goes
+    ahead of ``nocorr``.
 T3  ``PIG_TILT_EZ_BY_DEM_ID=1`` does the same without a nocorr root, and says
     which switch asked for it.
 T4  ``PIG_TILT_DOMAIN=full`` fits over the whole ice domain, warns when it is
@@ -236,6 +238,11 @@ def main() -> int:
     check("the static domain and the canon LSQ settings are untouched by it",
           fit.get("observation_mask").attrs.get("built_by") == "static control"
           and fit.get("dhdt_smoothness") is None and fit.get("robust_max_iter") == 8)
+
+    rec, out, err = run_main({"PIG_SOURCES": "nocorr, stac"})
+    check("PIG_SOURCES is a comma list, and the aligned STAC root precedes nocorr",
+          [v for _d, v in rec["sources"]] == ["is2ctempoatmlvis", "ctempoatmlvis", "stac", "nocorr"],
+          f"{[v for _d, v in rec['sources']]}")
 
     print("T3  PIG_TILT_EZ_BY_DEM_ID=1 alone does the same, and says which switch asked")
     rec, out, err = run_main({"PIG_TILT_EZ_BY_DEM_ID": "1"})

@@ -193,3 +193,11 @@ vendor/
 # elmer_synth synthetic-experiment run outputs (large; regenerable)
 # ---------------------------------------------------------------------------
 examples/elmer_synth/runs/
+
+# ---------------------------------------------------------------------------
+# examples/shelves: strip lists (from PGC's catalog, shelves.fetch_strips), working notes, trial runs
+# ---------------------------------------------------------------------------
+examples/shelves/*/strips_catalog.csv
+examples/shelves/*/STATUS.md
+examples/shelves/*/superseded*/
+examples/shelves/scratch/

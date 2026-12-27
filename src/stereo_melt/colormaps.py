@@ -41,11 +41,12 @@ _ICE_ANCHORS = [
 ]
 
 # Log-scale tick anchors LADDIE labels (m ice/yr), symmetric about zero.
-# LADDIE stops at +/-10; the 1-3 pattern is continued to +/-100 so the fast
-# shelves (PIG runs to ~100 m/yr near the grounding line) get their top decades
-# labelled instead of an unbroken ramp into the extend arrow.
-_MELT_TICKS = np.array([-100, -30, -10, -3, -1, -0.3, -0.1, 0,
-                        0.1, 0.3, 1, 3, 10, 30, 100], float)
+# LADDIE stops at +/-10; the 1-3 pattern is continued to +/-3000 so the fast
+# shelves (PIG runs to ~100 m/yr near the grounding line) and the raw per-cell
+# maps of fine-grid solves (which scatter to +/-2000 m/yr) get their top
+# decades labelled instead of an unbroken ramp into the extend arrow.
+_MELT_TICKS = np.array([-3000, -1000, -300, -100, -30, -10, -3, -1, -0.3, -0.1, 0,
+                        0.1, 0.3, 1, 3, 10, 30, 100, 300, 1000, 3000], float)
 
 #: NaN / masked cells render as neutral gray (LADDIE land/ocean tone), so
 #: they are never confused with the white strong-accretion extreme.
@@ -109,9 +110,12 @@ def melt_ticks(vmax: float = 10.0) -> np.ndarray:
 
 def add_melt_colorbar(fig, im, ax=None, *,
                       label="melt rate (m ice/yr)\nnegative = melt", **kw):
-    """Colorbar with LADDIE log ticks (plain decimal labels)."""
+    """Colorbar with LADDIE log ticks (plain decimal labels); the linear core
+    inside the norm's ``linthresh`` carries one tick, at zero."""
     vmax = float(im.norm.vmax)
+    lin = float(getattr(im.norm, "linthresh", 0.0))
     ticks = melt_ticks(vmax)
+    ticks = ticks[(ticks == 0) | (np.abs(ticks) >= lin - 1e-9)]
     cb = fig.colorbar(im, ax=ax, ticks=ticks, extend="both", **kw)
     cb.set_ticklabels([f"{t:g}" for t in ticks])
     cb.set_label(label)

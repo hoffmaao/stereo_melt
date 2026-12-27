@@ -57,7 +57,13 @@ SECONDS_PER_YEAR = 86400.0 * 365.25
 # ----------------------------------------------------------------------
 
 
-def load_stack(stack_prefix: str = "pig_stack") -> xr.DataArray:
+def load_stack(stack_prefix: str = "pig_stack", epochs=None) -> xr.DataArray:
+    """The basin stack, plus altimetry passes when ``PIG_ALT_STACKS`` is set.
+
+    ``epochs`` (optional) selects epochs -- from the DEM stack and from each
+    altimetry source separately, BEFORE the passes are referenced to the DEMs,
+    so a half-stack's passes are referenced only to that half's strips.
+    """
     stack, _ = load_basin_stack(
         config.PROCESSED_DIR,
         stack_prefix,
@@ -67,7 +73,79 @@ def load_stack(stack_prefix: str = "pig_stack") -> xr.DataArray:
         bad_epochs=tuple(getattr(config, "BAD_EPOCHS", ())),
         bad_strips=tuple(getattr(config, "BAD_STRIPS", ())),
     )
+    if epochs is not None:
+        stack = epochs(stack)
+    alt_sources = [s.strip().lower() for s in os.environ.get("PIG_ALT_STACKS", "").split(",") if s.strip()]
+    if alt_sources:
+        stack = merge_altimetry(stack, stack_prefix, alt_sources, epochs=epochs)
     return stack
+
+
+# Altimetry sources a stack can take as extra epochs (pig.build_altimetry_stack), and whether
+# their passes are referenced to the DEM network: CryoSat-2 swath passes carry per-pass biases
+# (penetration, roll) and are; ICESat-2 is the more accurate datum and is not -- its offsets
+# against the network are printed as a diagnostic of the DEMs on the shelf instead.
+ALT_REFERENCE = {"eolis": True, "is2": False}
+# Every source is then edited against the strips' own scatter about their per-pixel line
+# (altimetry_stack.edit_passes): an unedited CryoSat-2 merge biases the time-mean thickness
+# ~10 m low on PIG (rift / ocean returns). PIG_ALT_EDIT_K sets k (default 4); 0 turns it off.
+ALT_EDIT_FLOOR_M = 1.0
+
+
+def merge_altimetry(stack: xr.DataArray, stack_prefix: str, sources, epochs=None) -> xr.DataArray:
+    """Opt-in (``PIG_ALT_STACKS=eolis,is2``): append altimetry passes as epochs, within the window."""
+    from stereo_melt import altimetry_stack as alt
+    tag = stack_prefix.split("pig_stack_250m_", 1)[1] if "pig_stack_250m_" in stack_prefix else ""
+    t0, t1 = np.datetime64(config.START_TIME), np.datetime64(config.END_TIME)
+    edit_k = float(os.environ.get("PIG_ALT_EDIT_K", "4"))
+    line = alt.network_line(stack)                                  # fitted once: reference + edit
+    parts = []
+    for src in sources:
+        if src not in ALT_REFERENCE:
+            raise ValueError(f"PIG_ALT_STACKS: unknown source {src!r} (known: {sorted(ALT_REFERENCE)})")
+        files = sorted(config.PROCESSED_DIR.glob(f"pig_altstack_250m_{tag}_{src}_[0-9]*.nc"))
+        if not files:
+            raise FileNotFoundError(f"PIG_ALT_STACKS={src}: no pig_altstack_250m_{tag}_{src}_*.nc -- run "
+                                    "pig.build_altimetry_stack first")
+        a = xr.concat([load_basin_stack_file(f) for f in files], dim="time").sortby("time")
+        a = a.sel(time=slice(t0, t1))
+        _, uniq = np.unique(a.dem_id.values, return_index=True)        # overlapping pieces
+        a = a.isel(time=np.sort(uniq))
+        if epochs is not None:
+            a = epochs(a)
+        if ALT_REFERENCE[src]:
+            a, _ = alt.reference_passes(a, line=line)
+        else:
+            _, diag = alt.reference_passes(a, line=line)
+            o = diag.offset.values[np.isfinite(diag.offset.values)]
+            print(f"  [alt] {src}: NOT referenced; its offsets against the DEM network (a DEM-datum "
+                  f"diagnostic): median {np.median(o):+.2f} m, NMAD {1.4826 * np.median(np.abs(o - np.median(o))):.2f} m "
+                  f"over {o.size} passes", flush=True)
+        a.attrs["source"] = src
+        if edit_k > 0:
+            a = alt.edit_passes(a, line, k=edit_k, floor=ALT_EDIT_FLOOR_M)
+        parts.append(a)
+        print(f"  [alt] {src}: {a.sizes['time']} passes from {len(files)} file(s)", flush=True)
+    merged = alt.merge_epochs(stack, *parts)
+    print(f"  stack + altimetry: {stack.sizes['time']} DEM epochs + "
+          f"{merged.sizes['time'] - stack.sizes['time']} altimetry passes = {merged.sizes['time']}", flush=True)
+    return merged
+
+
+def epoch_weights(stack: xr.DataArray):
+    """Opt-in (``PIG_EPOCH_WEIGHTS=1``): per-epoch sigma for a weighted Eulerian fit, else None."""
+    if os.environ.get("PIG_EPOCH_WEIGHTS", "") != "1":
+        return None
+    from stereo_melt import altimetry_stack as alt
+    sig = alt.epoch_noise(stack)
+    print(f"  per-epoch weights (PIG_EPOCH_WEIGHTS=1): sigma median {np.median(sig):.2f} m, "
+          f"p10/p90 {np.percentile(sig, 10):.2f}/{np.percentile(sig, 90):.2f} m", flush=True)
+    return sig
+
+
+def load_basin_stack_file(path) -> xr.DataArray:
+    from stereo_melt.stack import load_stack as _load
+    return _load(path).load()
 
 
 def _subset_velocity(
@@ -715,7 +793,8 @@ def main(
     # See nansen.run_melt for rationale. robust_dh_dt=True enables Tukey-
     # biweight IRLS so per-strip residual stripes don't get amplified by
     # the ×9.42 hydrostatic gain into spurious dh/dt.
-    euler = eulerian_melt_rate(stack, vx, vy, a_dot=a_dot, d=firn, robust_dh_dt=True)
+    euler = eulerian_melt_rate(stack, vx, vy, a_dot=a_dot, d=firn, robust_dh_dt=True,
+                               epoch_sigma=epoch_weights(stack))
     print(f"  melt_rate: median={float(euler.melt_rate.median()):.2f}  "
           f"IQR=[{float(euler.melt_rate.quantile(0.25)):.2f}, "
           f"{float(euler.melt_rate.quantile(0.75)):.2f}] m ice/yr")

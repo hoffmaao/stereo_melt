@@ -119,6 +119,7 @@ def eulerian_melt_rate(
     vel_smooth_sigma_m: float | None = None,
     common_epoch: bool = False,
     epoch_rate_sigma_px: float = 2.0,
+    epoch_sigma: np.ndarray | None = None,
 ) -> xr.Dataset:
     r"""Return the basal melt-rate field from a repeat-DEM stack (Eulerian).
 
@@ -163,6 +164,12 @@ def eulerian_melt_rate(
     min_count : int
         Minimum finite samples per pixel required by the dh/dt
         regression; pixels with fewer valid samples are NaN.
+    epoch_sigma : numpy.ndarray, shape ``(time,)``, optional
+        Per-epoch error of ``h_stack`` (freeboard units) for a stack that
+        mixes sources (strips, ICESat-2, CryoSat-2 swath passes): the dh/dt
+        fit becomes weighted least squares and the mean thickness an
+        inverse-variance weighted mean. ``None`` (default) leaves both
+        unweighted, unchanged.
 
     Returns
     -------
@@ -177,12 +184,17 @@ def eulerian_melt_rate(
 
     H_f_stack = freeboard_to_thickness(h_stack, d=d, rho_w=rho_w, rho_i=rho_i)
 
-    reg = dh_dt(H_f_stack, min_count=min_count, robust=robust_dh_dt)
+    reg = dh_dt(H_f_stack, min_count=min_count, robust=robust_dh_dt, epoch_sigma=epoch_sigma)
     dHdt = reg["slope"] * SECONDS_PER_YEAR
 
     if common_epoch:
         H_f_mean = common_epoch_mean(H_f_stack, reg["slope"],
                                      sigma_px=epoch_rate_sigma_px)
+    elif epoch_sigma is not None:
+        w = xr.DataArray(1.0 / np.asarray(epoch_sigma, dtype="float64") ** 2, dims=("time",))
+        wf = w.where(H_f_stack.notnull())
+        H_f_mean = (H_f_stack * w).sum("time", skipna=True) / wf.sum("time")
+        H_f_mean = H_f_mean.where(H_f_stack.notnull().any("time"))
     else:
         H_f_mean = H_f_stack.mean("time", skipna=True)
 
